@@ -84,3 +84,31 @@ ldap3==2.9.1
 # linkify-it-py 是 gfm-like preset 的硬依赖（裸 URL 自动转链接），一并锁定。
 markdown-it-py==4.2.0
 linkify-it-py==2.1.1
+
+# ---------- AI 技能包依赖（I:\AI\AI技能包，41 个 zip 静态扫描汇总，2026-12-09） ----------
+# 仅补充项目原先缺失的直接依赖，不改动上文已有包的版本约束
+# （pandas / openpyxl / python-docx / playwright 沿用上文，用途与来源见技能包目录的 requirements.txt）。
+python-pptx
+xlrd
+pypdf
+PyPDF2
+pdfminer.six
+PyMuPDF
+reportlab
+pdf2image
+pypdfium2
+numpy
+rapidfuzz
+requests
+beautifulsoup4
+markdownify
+lxml
+defusedxml
+Pillow
+opencv-python
+ezdxf
+PyYAML
+# 可选（需系统级二进制，默认不装）：
+#   pytesseract  # pdf.zip 的 OCR 场景，另需系统安装 Tesseract-OCR
+#   pywin32      # gridman 私有 gridman-tools 需要，不随技能分发
+#   pdfplumber   # pdf.zip 文档提及的进阶文本/表格提取，脚本未直接 import
