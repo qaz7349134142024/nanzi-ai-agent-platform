@@ -111,3 +111,4 @@ frontend/public/flyfish-viewer-assets.json
 
 # 视频原片不入库（体积大，一旦提交会永久留在 git 历史；README 只引用压缩后的 mp4 / gif）
 *.mov
+.workbuddy
