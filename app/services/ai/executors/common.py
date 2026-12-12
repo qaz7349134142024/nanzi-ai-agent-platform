@@ -348,8 +348,20 @@ def _encode_image_data_url(local_path: str, ext: str = "") -> Optional[str]:
 
 
 def is_retryable_stream_error(exc: Exception) -> bool:
-    """判断流式输出异常是否属于可重试的 transient 错误。"""
-    if isinstance(exc, (ConnectionError, TimeoutError, IndexError, KeyError, ValueError, RuntimeError)):
+    """判断流式输出异常是否属于可重试的 transient 错误。
+
+    只认网络/传输层故障：连接中断、超时（含 ``ModelStreamIdleTimeoutError``）、
+    网关 5xx。解析与业务类异常（``ValueError`` / ``KeyError`` / ``IndexError`` /
+    ``RuntimeError``）**一律不重试**：这批异常在现有代码里主要来自「LLM 输出解析
+    失败」「联邦计划生成失败」「SQL 重复/门禁拦截」「缺少 API Key」等确定性失败，
+    同一份输入重发不会得到不同结果，只会让用户多等 2^n 秒退避，外加一次整轮
+    prefill。此前把它们一并视为可重试，最坏要白跑两轮整请求才把同样的错误抛出来。
+
+    唯一例外：异常消息命中 ``_TRANSIENT_STREAM_KEYWORDS``（如 "index out of
+    range"、"temporarily unavailable"）。这类措辞多来自上游帧错位或网关抖动，
+    重发有恢复可能，按原意图保留。
+    """
+    if isinstance(exc, (ConnectionError, TimeoutError)):
         return True
     msg = str(exc).lower()
     return any(keyword in msg for keyword in _TRANSIENT_STREAM_KEYWORDS)
