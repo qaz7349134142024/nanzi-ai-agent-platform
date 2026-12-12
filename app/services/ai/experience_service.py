@@ -457,6 +457,25 @@ def _injected_ids_key(trace_id: str) -> str:
     return _INJECTED_IDS_KEY.format(trace_id=trace_id)
 
 
+async def has_injection_record(trace_id: str) -> bool:
+    """本轮是否注入过经验。
+
+    **只读**：消费清单是信用分配的事，反思这里如果也去取一次，会把本该记账的
+    归因吃掉，导致「反思跑了但账没记」。
+    """
+    if not trace_id:
+        return False
+    try:
+        from app.core.redis import get_redis
+
+        redis = await get_redis()
+        if not redis:
+            return False
+        return bool(await redis.exists(_injected_ids_key(trace_id)))
+    except Exception:
+        return False
+
+
 async def remember_injected_ids(trace_id: str, ids: Iterable[str]) -> None:
     """记录本轮注入了哪些经验。失败只丢一次归因，不影响对话。"""
     id_list = [str(item) for item in (ids or []) if item]

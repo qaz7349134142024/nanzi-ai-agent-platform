@@ -150,6 +150,83 @@ def parse_reflection_payload(raw: str) -> Optional[dict[str, Any]]:
     }
 
 
+async def load_trace_snapshot(trace_id: str) -> Optional[dict[str, Any]]:
+    """组装一轮轨迹，供反思使用。
+
+    取三样东西：问题与回答（历史表）、工具调用序列（轨迹表）、本轮是否注入过经验
+    （Redis 标记，只读不消费——消费是信用分配的事，这里不能抢）。
+    轨迹表可能很大，工具步骤只取前 50 条、每条截断，反思不需要完整输入。
+    """
+    from sqlalchemy import select
+
+    from app.core.orm import AsyncSessionLocal
+    from app.models.audit import AgentExecutionHistory, AgentExecutionTrace
+
+    async with AsyncSessionLocal() as session:
+        history = (
+            await session.execute(
+                select(AgentExecutionHistory).where(AgentExecutionHistory.trace_id == trace_id)
+            )
+        ).scalars().first()
+        if history is None:
+            return None
+
+        steps = (
+            await session.execute(
+                select(AgentExecutionTrace)
+                .where(AgentExecutionTrace.trace_id == trace_id)
+                .order_by(AgentExecutionTrace.step_number)
+                .limit(50)
+            )
+        ).scalars().all()
+
+    tool_steps = []
+    for step in steps:
+        tool_name = getattr(step, "tool_name", None)
+        if not tool_name:
+            continue
+        payload = str(getattr(step, "tool_input", "") or "")[:200]
+        tool_steps.append(f"{tool_name}({payload})")
+
+    from app.services.ai.experience_service import has_injection_record
+
+    return {
+        "trace_id": trace_id,
+        "query": getattr(history, "query", "") or "",
+        "summary": getattr(history, "summary", "") or "",
+        "feedback": getattr(history, "feedback", None),
+        "status": getattr(history, "status", "success") or "success",
+        "scene": "assistant",
+        "tool_steps": tool_steps,
+        "injected": await has_injection_record(trace_id),
+    }
+
+
+async def reflect_trace(trace_id: str, *, force: bool = False) -> dict[str, Any]:
+    """对某个 trace 执行一次反思（供手动接口与后续调度复用）。
+
+    ``force=True`` 可绕过策略判定，用于人工验证或补提炼，但**绕不过反回声室**的
+    数据事实——注入过经验的轨迹即使强制也会被 LLM 读到被污染的内容，所以 force
+    只跳过「无反馈/无工具」这类保守门槛，不跳过注入检查。
+    """
+    snapshot = await load_trace_snapshot(trace_id)
+    if snapshot is None:
+        return {"stored": False, "reason": "trace_not_found", "experience_id": None}
+
+    if snapshot["injected"]:
+        return {"stored": False, "reason": "skipped_injected_trace", "experience_id": None}
+
+    if not force and not should_reflect(
+        has_feedback=bool(snapshot["feedback"]),
+        tool_call_count=len(snapshot["tool_steps"]),
+        experience_injected=snapshot["injected"],
+        status=snapshot["status"],
+    ):
+        return {"stored": False, "reason": "skipped_by_policy", "experience_id": None}
+
+    return await reflect_and_store(snapshot)
+
+
 async def reflect_and_store(
     trace: dict[str, Any],
     *,

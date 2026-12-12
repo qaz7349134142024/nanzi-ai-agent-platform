@@ -68,3 +68,18 @@ async def review_experience(
         # 409：状态冲突，不是参数错误。前端据此提示「该经验已被他人处理」。
         raise HTTPException(status_code=409, detail=error)
     raise HTTPException(status_code=400, detail=error)
+
+
+@router.post("/reflect/{trace_id}")
+async def reflect_trace(
+    trace_id: str,
+    force: bool = Query(False, description="跳过策略门槛（反回声室仍然生效）"),
+    user: Dict[str, Any] = Depends(skill_platform_admin),
+):
+    """对指定回合手动触发一次反思提炼，用于验证与补提炼。"""
+    from app.services.ai.experience_reflection_service import reflect_trace as run_reflection
+
+    result = await run_reflection(trace_id, force=force)
+    if result.get("reason") == "trace_not_found":
+        raise HTTPException(status_code=404, detail="该 trace 没有执行历史")
+    return {"code": 200, "data": result}
