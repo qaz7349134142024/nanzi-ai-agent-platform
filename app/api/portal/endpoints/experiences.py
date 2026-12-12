@@ -83,3 +83,23 @@ async def reflect_trace(
     if result.get("reason") == "trace_not_found":
         raise HTTPException(status_code=404, detail="该 trace 没有执行历史")
     return {"code": 200, "data": result}
+
+
+@router.get("/skill-proposal")
+async def skill_proposal(
+    scene: str = Query(..., description="场景，如 data"),
+    intent: str = Query("", description="意图，留空则不限"),
+    user: Dict[str, Any] = Depends(skill_platform_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """把同场景同意图的高置信经验归纳成技能草稿提案。
+
+    只返回提案与可粘贴的 markdown，不写入技能目录——草稿是否成立要人判断，
+    落盘属于既有技能发布流的职责。
+    """
+    from app.services.ai.skill_draft_service import propose_skill_draft, render_skill_markdown
+
+    result = await propose_skill_draft(db, scene=scene, intent=intent)
+    if result.get("ready"):
+        result["markdown"] = render_skill_markdown(result["draft"])
+    return {"code": 200, "data": result}
