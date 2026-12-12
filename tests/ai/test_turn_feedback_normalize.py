@@ -10,6 +10,7 @@ from app.utils.turn_feedback import (
     REASON_CODE_LABELS,
     normalize_feedback_reason_codes,
     normalize_feedback_source,
+    summarize_reason_codes,
 )
 
 
@@ -61,3 +62,36 @@ def test_labels_and_whitelist_stay_in_sync():
     """文案表与白名单必须同源，否则会出现「能提交但没中文名」的标签。"""
     assert set(REASON_CODE_LABELS) == set(ALLOWED_REASON_CODES)
     assert ALLOWED_FEEDBACK_SOURCES == {"explicit", "implicit"}
+
+
+def test_summary_keeps_whitelisted_rows_even_at_zero():
+    """某周没人点过某个原因时，整行不能消失——否则图表行数会随数据跳动。"""
+    rows = summarize_reason_codes([["inaccurate"]])
+    assert len(rows) == len(REASON_CODE_LABELS)
+    by_code = {row["code"]: row for row in rows}
+    assert by_code["inaccurate"]["count"] == 1
+    assert by_code["inaccurate"]["label"] == "答案不准"
+    assert by_code["too_slow"]["count"] == 0
+
+
+def test_summary_appends_unknown_codes_so_totals_add_up():
+    rows = summarize_reason_codes([["inaccurate", "legacy_code"]])
+    assert rows[-1]["code"] == "legacy_code"
+    assert rows[-1]["label"] == "legacy_code"
+    assert rows[-1]["count"] == 1
+    assert sum(row["count"] for row in rows) == 2
+
+
+def test_summary_counts_across_rows():
+    by_code = {
+        row["code"]: row["count"]
+        for row in summarize_reason_codes([["too_slow"], ["too_slow", "inaccurate"]])
+    }
+    assert by_code["too_slow"] == 2
+    assert by_code["inaccurate"] == 1
+
+
+def test_summary_tolerates_legacy_scalar_and_garbage():
+    assert all(row["count"] == 0 for row in summarize_reason_codes([None, 123, {"a": 1}]))
+    by_code = {row["code"]: row["count"] for row in summarize_reason_codes(["too_slow"])}
+    assert by_code["too_slow"] == 1

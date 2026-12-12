@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Iterable, Optional
 
 #: 负反馈原因标签。字典顺序即前端展示顺序。
@@ -59,3 +60,32 @@ def normalize_feedback_source(value: Any) -> Optional[str]:
         return None
     source = value.strip().lower()
     return source if source in ALLOWED_FEEDBACK_SOURCES else None
+
+
+def summarize_reason_codes(value_groups: Iterable[Any]) -> list[dict[str, Any]]:
+    """把多行标签数组聚合成「白名单顺序 + 未知标签追加」的分布。
+
+    两条口径必须固定，否则看板会被质疑：
+    1. 白名单项**即使计数为 0 也保留**——某周没人点过某个原因时若整行消失，
+       图表的行数与顺序会随数据跳动，趋势变得不可比；
+    2. 白名单之外的标签**追加在后面**——只报白名单会让各分项之和小于反馈
+       总数，看起来像统计漏数。
+    """
+    counter: Counter = Counter()
+    for codes in value_groups or []:
+        if isinstance(codes, str):
+            codes = [codes]
+        if not isinstance(codes, (list, tuple, set)):
+            continue
+        for code in codes:
+            if isinstance(code, str) and code:
+                counter[code] += 1
+
+    breakdown: list[dict[str, Any]] = [
+        {"code": code, "label": label, "count": counter.get(code, 0)}
+        for code, label in REASON_CODE_LABELS.items()
+    ]
+    for code, count in counter.items():
+        if code not in REASON_CODE_LABELS:
+            breakdown.append({"code": code, "label": code, "count": count})
+    return breakdown

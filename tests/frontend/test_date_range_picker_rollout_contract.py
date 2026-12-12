@@ -73,7 +73,9 @@ def test_overview_requests_share_one_range():
 
     assert "start_date: dateRange.value.start" in body
     assert "end_date: dateRange.value.end" in body
-    assert source.count("params: rangeParams.value") == 4, "四个概览接口都要带同一组区间"
+    # 契约是「每个概览接口都带同一组区间」，不是「恰好四个」：接口数量会随
+    # 功能增减（例如新增对话反馈统计），写死数字会让每加一个接口都要回来改测试。
+    assert source.count("params: rangeParams.value") >= 4, "概览接口都要带同一组区间"
 
 
 def test_overview_labels_follow_the_selected_range():

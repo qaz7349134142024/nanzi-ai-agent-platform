@@ -4,6 +4,7 @@ Dashboard API endpoints for statistics and overview data.
 import csv
 import io
 import json
+from collections import Counter
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
@@ -17,6 +18,7 @@ from app.utils.image_usage import IMAGE_USAGE_TOOL_NAMES, image_usage_from_tool_
 from app.models.user import User
 from app.models.agent import AIAgent
 from app.services.online_presence_service import OnlinePresenceService
+from app.utils.turn_feedback import summarize_reason_codes
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 
@@ -1359,3 +1361,93 @@ async def export_image_usage_stats(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# 反馈归因是 JSON 数组，展开语法随库而异（MySQL 的 JSON_TABLE / PG 的
+# jsonb_array_elements 互不通用）。为保证两套库结果一致，SQL 里只做 COUNT 与
+# GROUP BY，数组元素统一在 Python 侧聚合；用上限控制内存占用。
+_FEEDBACK_REASON_SCAN_LIMIT = 20000
+
+
+@router.get("/chat-feedback-stats")
+async def get_chat_feedback_stats(
+    period: str = Query("week", pattern="^(today|week|month)$"),
+    start_date: Optional[str] = Query(None, description="开始日期 YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="结束日期 YYYY-MM-DD"),
+    user: dict = Depends(require_api_key),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """对话级反馈覆盖率与归因分布。
+
+    覆盖率 = 有反馈的轮次 / 总轮次。这是「越用越聪明」能否被度量的前置指标：
+    没有它，经验命中率与负反馈率的变化都无从解释，也没法判断一次策略调整
+    是真的有效还是反馈样本本身波动。
+    """
+    admin_flag = is_admin(user)
+    user_name = user["user_name"]
+    range_start, range_end = _resolve_stats_window(period, start_date, end_date)
+
+    filters = [
+        AgentExecutionHistory.created_at >= range_start,
+        AgentExecutionHistory.created_at <= range_end,
+    ]
+    if not admin_flag:
+        filters.append(AgentExecutionHistory.username == user_name)
+
+    total_turns = int(
+        (
+            await db.execute(
+                select(func.count()).select_from(AgentExecutionHistory).where(*filters)
+            )
+        ).scalar()
+        or 0
+    )
+
+    rating_rows = (
+        await db.execute(
+            select(AgentExecutionHistory.feedback, func.count().label("count"))
+            .where(*filters, AgentExecutionHistory.feedback.isnot(None))
+            .group_by(AgentExecutionHistory.feedback)
+        )
+    ).all()
+    up_count = sum(int(count) for feedback_value, count in rating_rows if feedback_value == "up")
+    down_count = sum(int(count) for feedback_value, count in rating_rows if feedback_value == "down")
+    feedback_turns = up_count + down_count
+
+    detail_rows = (
+        await db.execute(
+            select(
+                AgentExecutionHistory.feedback_reason_codes,
+                AgentExecutionHistory.feedback_source,
+            )
+            .where(*filters, AgentExecutionHistory.feedback.isnot(None))
+            .order_by(desc(AgentExecutionHistory.created_at))
+            .limit(_FEEDBACK_REASON_SCAN_LIMIT)
+        )
+    ).all()
+
+    source_counter: Counter = Counter()
+    reason_groups: List[Any] = []
+    for reason_codes, source in detail_rows:
+        if source:
+            source_counter[str(source)] += 1
+        reason_groups.append(reason_codes)
+
+    return {
+        "code": 200,
+        "data": {
+            "range": {
+                "start": range_start.isoformat(),
+                "end": range_end.isoformat(),
+                "period": period,
+            },
+            "total_turns": total_turns,
+            "feedback_turns": feedback_turns,
+            "coverage_rate": round(feedback_turns / total_turns, 4) if total_turns else 0.0,
+            "up": up_count,
+            "down": down_count,
+            "source_breakdown": dict(source_counter),
+            "reason_breakdown": summarize_reason_codes(reason_groups),
+            "reason_scanned": len(detail_rows),
+        },
+    }

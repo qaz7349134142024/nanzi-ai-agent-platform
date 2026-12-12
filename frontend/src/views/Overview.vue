@@ -309,6 +309,70 @@
         </div>
       </div>
 
+      <!-- 对话反馈：覆盖率与归因分布（P0 的度量入口） -->
+      <div class="ov-card">
+        <div class="ov-card-head">
+          <div class="flex min-w-0 items-center gap-2">
+            <h3 class="ov-card-title">对话反馈</h3>
+            <span class="ov-scope-badge">{{ rangeName }} · 覆盖率与归因</span>
+          </div>
+          <span class="shrink-0 whitespace-nowrap text-xs text-gray-400 tabular-nums dark:text-slate-400">
+            覆盖
+            <strong class="font-semibold text-gray-700 dark:text-slate-200">{{ feedbackCoveragePercent }}%</strong>
+          </span>
+        </div>
+        <div class="ov-card-body pt-3">
+          <div v-if="!feedbackStats" class="text-xs text-gray-400 dark:text-slate-500">
+            暂无数据
+          </div>
+          <template v-else>
+            <div class="grid grid-cols-3 gap-3 text-center">
+              <div>
+                <div class="text-lg font-semibold tabular-nums text-gray-900 dark:text-slate-100">
+                  {{ feedbackStats.feedback_turns }}
+                </div>
+                <div class="mt-0.5 text-[11px] text-gray-500 dark:text-slate-400">
+                  有反馈轮次 / 共 {{ feedbackStats.total_turns }}
+                </div>
+              </div>
+              <div>
+                <div class="text-lg font-semibold tabular-nums text-emerald-600">
+                  {{ feedbackStats.up }}
+                </div>
+                <div class="mt-0.5 text-[11px] text-gray-500 dark:text-slate-400">赞</div>
+              </div>
+              <div>
+                <div class="text-lg font-semibold tabular-nums text-rose-500">
+                  {{ feedbackStats.down }}
+                </div>
+                <div class="mt-0.5 text-[11px] text-gray-500 dark:text-slate-400">踩</div>
+              </div>
+            </div>
+
+            <div class="mt-4 space-y-2">
+              <div
+                v-for="row in feedbackStats.reason_breakdown"
+                :key="row.code"
+                class="flex items-center gap-2"
+              >
+                <span class="w-20 shrink-0 truncate text-xs text-gray-600 dark:text-slate-300">
+                  {{ row.label }}
+                </span>
+                <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-gray-100 dark:bg-slate-800">
+                  <div
+                    class="h-full rounded-full bg-primary/70"
+                    :style="{ width: `${Math.round((row.count / feedbackReasonPeak) * 100)}%` }"
+                  />
+                </div>
+                <span class="w-8 shrink-0 text-right text-xs tabular-nums text-gray-500 dark:text-slate-400">
+                  {{ row.count }}
+                </span>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+
       <!-- 第 4 层：近期动态（活跃用户 + 最近调用） -->
       <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <RecentUsersCard
@@ -842,6 +906,45 @@ const flushSectionErrors = () => {
   sectionErrors.value = [];
 };
 
+type ChatFeedbackReasonRow = { code: string; label: string; count: number };
+
+const feedbackStats = ref<{
+  total_turns: number;
+  feedback_turns: number;
+  coverage_rate: number;
+  up: number;
+  down: number;
+  source_breakdown: Record<string, number>;
+  reason_breakdown: ChatFeedbackReasonRow[];
+} | null>(null);
+
+const feedbackCoveragePercent = computed(
+  () => Math.round((feedbackStats.value?.coverage_rate ?? 0) * 1000) / 10
+);
+
+/** 条形宽度按出现最多的原因归一；全为 0 时用 1 兜底，避免除零。 */
+const feedbackReasonPeak = computed(() =>
+  Math.max(1, ...(feedbackStats.value?.reason_breakdown ?? []).map((row) => row.count))
+);
+
+const fetchChatFeedbackStats = async () => {
+  const seq = dataSeq;
+  try {
+    const response = await axios.get(
+      `${API_BASE}/api/portal/dashboard/chat-feedback-stats`,
+      {
+        params: rangeParams.value,
+      }
+    );
+    if (seq !== dataSeq) return;
+    feedbackStats.value = response.data?.data ?? null;
+  } catch (error) {
+    if (seq !== dataSeq) return;
+    console.error("Failed to fetch chat feedback stats:", error);
+    reportSectionError("对话反馈");
+  }
+};
+
 const fetchAgentStats = async () => {
   const seq = dataSeq;
   try {
@@ -988,7 +1091,12 @@ const refreshData = async () => {
   loading.value = true;
   try {
     await refreshPeriodBoundData();
-    await Promise.all([fetchRecentActivities(), fetchTrends24h(), fetchOnlineUsers()]);
+    await Promise.all([
+      fetchRecentActivities(),
+      fetchTrends24h(),
+      fetchOnlineUsers(),
+      fetchChatFeedbackStats(),
+    ]);
   } finally {
     loading.value = false;
   }
