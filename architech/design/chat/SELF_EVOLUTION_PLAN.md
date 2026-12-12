@@ -46,7 +46,7 @@
 | 长期偏好 | `ltm_service`（Redis HASH） | 可用，但无置信度/时效 |
 | 主动召回 | `memory_search` 工具 | 可用 |
 | 经验库雏形 | `ai_chatbi_examples`（含 `feedback_type`/`use_count`/`rag_sync_status`） | 仅 ChatBI 采纳场景 |
-| 反馈入口雏形 | `ExampleFlowGuideBanner.vue` 采纳点赞 | 仅覆盖 SQL 采纳 |
+| 反馈入口 | `POST /chat/feedback`（`chat_feedback.py`）+ `EmbedChat`/`AgentDebug` 调用 | 已有赞/踩，缺原因标签与隐式信号 |
 | 技能体系 | 技能注册、发布血缘、审核流（`element:skills:admin`） | 可用 |
 | 全链路追踪 | Langfuse、`ExecutionPerformanceTracker`、`nanzi.llm.call` span | 可用 |
 | 提示词版本 | `prompt_layout` rollout | 可用 |
@@ -137,24 +137,25 @@ flowchart TB
 | P0-T4 | LTM 硬超时改为可降级读取（超时即跳过，不占固定 200ms） | `agent_service.py:1965` | Redis P99 抖动时 TTFT 不劣化 |
 | P0-T5 | 收紧重试：解析类异常不再整轮重发；两层重试收敛为单层预算 | `executors/common.py:350-353`、`:20`；`models.py:106` | 人为注入解析异常时不再触发全量重发 |
 | P0-T6 | 补齐模型注册的 `context_size` / `max_output_tokens` | `ai_models`（走后台模型管理，不写死） | 上下文用量不再长期贴近 64k |
-| P0-T7 | 对话级反馈表与接口 | 新表 `ai_turn_feedback` | 赞/踩可落库并绑定 `trace_id` |
-| P0-T8 | 前端反馈入口（赞/踩 + 原因标签 + 重写采纳） | `EmbedChat.vue` 消息操作区 | 三种反馈都能写入 P0-T7 表 |
+| P0-T7 | 对话级反馈补「原因标签 + 信号来源」 | **扩展既有接口**（`chat_feedback.py`）+ `ai_agent_execution_history` 三列 + `utils/turn_feedback.py` | 赞/踩可带原因标签落库；撤销反馈同步清空归因 |
+| P0-T8 | 前端点踩后补原因标签选择 | `EmbedChat.vue` 消息操作区（赞/踩入口已存在） | 多选原因提交给 `POST /chat/feedback` |
+
+> **实测修正**：`POST /chat/feedback` 与 `ai_agent_execution_history.feedback` 列在 P0 之前就已存在，前端两个页面都在调用，up/down 还会触发 ChatBI 经验沉淀。因此 T7 的落位从「新建 `ai_turn_feedback` 表」改为「扩展现有三列」——另起一张表要么双写、要么改所有读取方，收益不抵风险。缺的只是归因维度。
 | P0-T9 | 反馈覆盖率与 TTFT 双指标看板 | 复用现有观测 | 覆盖率 ≥ 30% |
 
-**表设计（`ai_turn_feedback`）**
+**字段落位（扩展现有表，不新建）**
+
+`ai_agent_execution_history` 新增三列（`db-prod/V235`、`db-prod-pg/V133`）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `id` | char(36) PK | 主键 |
-| `trace_id` | varchar(64) | 关联 Langfuse trace，用于回捞现场 |
-| `conversation_id` / `message_id` | varchar(64) | 会话与消息定位 |
-| `user_id` / `tenant_id` / `agent_id` | varchar | 权限与场景维度 |
-| `rating` | tinyint | 1 赞 / -1 踩 |
-| `reason_codes` | json | 原因标签（不准/太慢/答非所问/工具失败等） |
-| `rewrite_adopted` | tinyint | 用户是否采纳了重写结果（隐式正反馈） |
-| `created_at` | datetime | 时间 |
+| `feedback_reason_codes` | JSON NULL | 原因标签数组，白名单在 `app/utils/turn_feedback.py` |
+| `feedback_source` | VARCHAR(16) NULL | `explicit`=用户显式反馈、`implicit`=隐式采纳、`system`=心跳复盘 |
+| `feedback_at` | DATETIME NULL | 反馈提交时间，用于与 trace 时间窗对齐 |
 
-索引：`trace_id`、`(conversation_id, created_at)`、`(agent_id, rating, created_at)`。
+沿用既有列：`trace_id`（唯一，回捞现场）、`conversation_id`、`user_id`、`agent_id`、`feedback`（up/down）。
+
+**隐式信号**（重写采纳、中断、追问）复用同两个列，用 `feedback_source='implicit'` 区分，不额外建表——否则统计时要 union 两张表，口径更难统一。
 
 **风险**：P0-T2/T5 触及主链路，必须分两次上线；先上观测，再改行为。
 

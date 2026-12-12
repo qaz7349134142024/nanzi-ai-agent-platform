@@ -1,3 +1,4 @@
+from datetime import datetime
 from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,6 +9,11 @@ from app.core.orm import get_db_session as get_db
 from app.core.dependencies import require_api_key
 from app.models.audit import AgentExecutionHistory
 from app.services.chatbi_example_service import ExampleService
+from app.utils.turn_feedback import (
+    REASON_CODE_LABELS,
+    normalize_feedback_reason_codes,
+    normalize_feedback_source,
+)
 
 router = APIRouter()
 
@@ -15,6 +21,23 @@ class FeedbackRequest(BaseModel):
     trace_id: str
     feedback: str  # "up" or "down"
     user_id: Optional[str] = None
+    # 负反馈原因标签（白名单见 app/utils/turn_feedback.py）；点赞时通常为空。
+    reason_codes: Optional[list[str]] = None
+    # explicit=用户显式反馈；implicit=系统推断的隐式采纳。缺省按 explicit 记。
+    source: Optional[str] = None
+
+
+@router.get("/feedback/reason-codes")
+async def list_feedback_reason_codes(_=Depends(require_api_key)):
+    """反馈原因标签字典。
+
+    中文文案只在这里定义一份：前端渲染与后端统计都读同一份口径，避免两边各写
+    一套导致「用户点的」和「看板算的」对不上。
+    """
+    return {
+        "code": 200,
+        "data": [{"value": key, "label": label} for key, label in REASON_CODE_LABELS.items()],
+    }
 
 @router.post("/feedback")
 async def collect_feedback(
@@ -42,6 +65,24 @@ async def collect_feedback(
     try:
         new_feedback = None if request.feedback == "none" else request.feedback
         setattr(history, "feedback", new_feedback)
+        if new_feedback is None:
+            # 撤销反馈时一并清掉归因维度：否则「已取消」的行仍留着旧标签，
+            # 会被反馈覆盖率和失败模式统计算进去。
+            setattr(history, "feedback_reason_codes", None)
+            setattr(history, "feedback_source", None)
+            setattr(history, "feedback_at", None)
+        else:
+            setattr(
+                history,
+                "feedback_reason_codes",
+                normalize_feedback_reason_codes(request.reason_codes),
+            )
+            setattr(
+                history,
+                "feedback_source",
+                normalize_feedback_source(request.source) or "explicit",
+            )
+            setattr(history, "feedback_at", datetime.now())
         await db.commit()
     except Exception as e:
         await db.rollback()

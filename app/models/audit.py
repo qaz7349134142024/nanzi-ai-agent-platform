@@ -65,6 +65,13 @@ class AgentExecutionHistory(Base):
     model_id = Column(String(255))
     model_config_id = Column(String(36))
     feedback = Column(String(10), nullable=True, comment='用户反馈: up, down')
+    # 反馈的归因维度：没有原因标签时，「点踩」只是一个数字，无法归类成可复用的
+    # 失败模式（检索为空 / 工具失败 / 口径错 / 太慢），经验闭环就没有入口。
+    # 白名单与归一化在 app/utils/turn_feedback.py 单点定义。
+    feedback_reason_codes = Column(JSON, nullable=True, comment='反馈原因标签数组')
+    # explicit=用户显式点赞/点踩，implicit=系统推断的隐式采纳（如重写后采用）。
+    feedback_source = Column(String(16), nullable=True, comment='反馈来源: explicit, implicit')
+    feedback_at = Column(DateTime, nullable=True, comment='反馈提交时间')
     # 回答该轮的智能体身份快照。历史表原本只落 agent_id，展示名靠实时查 ai_agents
     # 回填——智能体被删除、或当前用户看不到它时，已发生的对话会回溯性失去署名。
     # 这里在写入时刻固化一份；存量为 NULL 的行仍回落到 ai_agents 查询 + Redis 兜底。
