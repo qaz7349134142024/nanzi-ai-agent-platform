@@ -26,6 +26,10 @@ class Experience(Base):
     query_pattern = Column(
         String(512), nullable=False, default="", server_default="", comment="归一化问题模式"
     )
+    # 去重指纹：sha1(scene::归一化模式)。用归一化后的模式而不是原文，才能让
+    # 「同一句话换个说法」命中同一条经验，否则库会被同一做法的多种表述填满。
+    # 可空：存量行不回填（Python 的归一化规则无法在 SQL 里复现）。
+    fingerprint = Column(String(64), nullable=True, comment="去重指纹")
     decision = Column(JSON, nullable=False, comment="经验本体: 工具链/口径/提示词要点/降级策略")
     outcome = Column(Text, nullable=True, comment="结果摘要")
     feedback_type = Column(String(10), nullable=False, default="up", server_default="up")

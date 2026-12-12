@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any, Iterable, Optional
@@ -29,6 +30,33 @@ CONFIDENCE_WEIGHT = 0.25
 
 #: 低于该分数视为「不相关」，宁可不注入也不要塞一条似是而非的经验。
 MIN_SCORE = 0.15
+
+#: 归一化后的问题模式长度上限。
+MAX_PATTERN_CHARS = 200
+
+
+def normalize_query_pattern(pattern: str) -> str:
+    """把问题模式收敛成可比较的形态：去空白、去标点、压到上限。
+
+    去重与检索共用这一份规则，避免「查重按一种口径、检索按另一种」。
+    """
+    text = re.sub(r"\s+", "", str(pattern or ""))
+    text = re.sub(r"[，。、；：？！,.;:?!]", "", text)
+    return text[:MAX_PATTERN_CHARS]
+
+
+def compute_fingerprint(scene: str, query_pattern: str) -> str:
+    """去重指纹：``sha1(scene::归一化模式)``。
+
+    用归一化后的模式而不是原文——同一句话换个说法（多个空格、多个逗号）应命中
+    同一条经验，否则库里会堆满同一做法的多种表述。归一化后为空时返回空串，
+    由调用方决定跳过。
+    """
+    normalized = normalize_query_pattern(query_pattern)
+    if not normalized:
+        return ""
+    payload = f"{str(scene or '').strip().lower()}::{normalized}"
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
 def extract_terms(text: str) -> set[str]:

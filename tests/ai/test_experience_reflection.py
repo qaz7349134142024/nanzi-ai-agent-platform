@@ -5,6 +5,7 @@
 """
 from app.services.ai.experience_reflection_service import (
     build_reflection_messages,
+    compute_fingerprint,
     normalize_query_pattern,
     parse_reflection_payload,
     should_reflect,
@@ -118,3 +119,18 @@ def test_parse_trusts_first_valid_object():
     """第一个能解析的对象就是答案：它说不可提炼，就不再往后找。"""
     raw = '{"valuable": false} 后面还有 {"valuable": true, "query_pattern": "x"}'
     assert parse_reflection_payload(raw) is None
+
+
+def test_fingerprint_ignores_whitespace_and_punctuation():
+    """同一句话换个写法必须命中同一条经验，否则库会被同一做法填满。"""
+    a = compute_fingerprint("data", "上月 销售额统计")
+    b = compute_fingerprint("data", "上月销售额统计。")
+    assert a == b
+
+
+def test_fingerprint_separates_scenes():
+    assert compute_fingerprint("data", "同一句话") != compute_fingerprint("assistant", "同一句话")
+
+
+def test_empty_pattern_yields_empty_fingerprint():
+    assert compute_fingerprint("data", "   ") == ""

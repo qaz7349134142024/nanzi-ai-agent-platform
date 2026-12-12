@@ -41,11 +41,13 @@ REFLECTION_SYSTEM_PROMPT = """你是对话系统的经验提炼器。给定一�
 """
 
 
-def normalize_query_pattern(pattern: str) -> str:
-    """把问题模式收敛成可比较的形态：去空白、去标点、压到上限。"""
-    text = re.sub(r"\s+", "", str(pattern or ""))
-    text = re.sub(r"[，。、；：？！,.;:?!]", "", text)
-    return text[:MAX_PATTERN_CHARS]
+# 归一化与指纹统一由 experience_service 提供：去重（指纹）与检索必须共用同一套
+# 归一化规则，两处各写一份迟早会出现「查重按 A 口径、检索按 B 口径」。
+# 这里 re-export 以保持既有导入路径可用。
+from app.services.ai.experience_service import (  # noqa: F401
+    compute_fingerprint,
+    normalize_query_pattern,
+)
 
 
 def should_reflect(
@@ -296,16 +298,30 @@ async def _store_experience(
     from app.services.ai.experience_service import compute_confidence
 
     async def _run(session: Any) -> dict[str, Any]:
-        # 精确查重：同场景同模式已有条目就跳过。指纹化去重（含 decision 相似度）
-        # 属 P2-T2，这里先挡住最明显的重复写入。
-        existing = (
-            await session.execute(
-                select(Experience).where(
-                    Experience.scene == payload["scene"],
+        from sqlalchemy import or_, select
+
+        from app.models.experience import Experience
+        from app.services.ai.experience_service import compute_confidence
+
+        fingerprint = compute_fingerprint(payload["scene"], payload["query_pattern"])
+        # 新行按指纹匹配；存量行没有指纹，仍用原文兜底（指纹不回填，因为归一化
+        # 规则在 Python 侧，SQL 复现不了）。
+        match_conditions = [
+            Experience.scene == payload["scene"],
+            Experience.tenant_scope == tenant_scope,
+        ]
+        if fingerprint:
+            match_conditions.append(
+                or_(
+                    Experience.fingerprint == fingerprint,
                     Experience.query_pattern == payload["query_pattern"],
-                    Experience.tenant_scope == tenant_scope,
                 )
             )
+        else:
+            match_conditions.append(Experience.query_pattern == payload["query_pattern"])
+
+        existing = (
+            await session.execute(select(Experience).where(*match_conditions))
         ).scalars().first()
         if existing is not None:
             if existing.decision == payload["decision"]:
@@ -319,6 +335,7 @@ async def _store_experience(
             scene=payload["scene"],
             intent=payload["intent"],
             query_pattern=payload["query_pattern"],
+            fingerprint=fingerprint or None,
             decision=payload["decision"],
             outcome=payload["outcome"],
             feedback_type="up",
