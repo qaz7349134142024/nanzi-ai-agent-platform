@@ -5,6 +5,7 @@
 2-gram 切片是这条链路正确性的基础，必须有测试盯着。
 """
 from app.services.ai.experience_service import (
+    resolve_experience_scene,
     extract_terms,
     rank_experiences,
     score_experience,
@@ -75,3 +76,44 @@ def test_rank_tie_breaks_by_confidence():
 
 def test_rank_returns_empty_for_blank_query():
     assert rank_experiences("", [{"id": "a", "query_pattern": "x"}]) == []
+
+
+def test_audit_business_scenes_are_recognized():
+    """审计人员的三类高频工作必须各自成场景，做法不能互相迁移。"""
+    from types import SimpleNamespace
+
+    decision = SimpleNamespace(turn_kind="knowledge")
+    assert resolve_experience_scene(decision, user_query="某条例第几条怎么规定的") == "law"
+    assert resolve_experience_scene(decision, user_query="帮我起草整改报告") == "report"
+    assert resolve_experience_scene(decision, user_query="这批数据有什么疑点") == "issue"
+
+
+def test_business_keywords_beat_route_kind():
+    """路由判成 knowledge，但问题本身是法规查询时，场景应取 law。"""
+    from types import SimpleNamespace
+
+    decision = SimpleNamespace(turn_kind="knowledge")
+    assert resolve_experience_scene(decision, user_query="审计准则对函证有什么要求") == "law"
+
+
+def test_plain_question_falls_back_to_route_kind():
+    from types import SimpleNamespace
+
+    assert resolve_experience_scene(
+        SimpleNamespace(turn_kind="data_query"), user_query="上月销售额是多少"
+    ) == "data"
+    assert resolve_experience_scene(SimpleNamespace(turn_kind="general"), user_query="你好") == "assistant"
+
+
+def test_data_and_knowledge_keywords_work_without_route_help():
+    """路由判成 general 时，数据与知识问题仍要落到正确场景。
+
+    这是实测发现的缺口：只给 law/report/issue 配关键词时，数据类问题会掉进
+    assistant，库里的数据经验永远检索不到。
+    """
+    from types import SimpleNamespace
+
+    general = SimpleNamespace(turn_kind="general")
+    assert resolve_experience_scene(general, user_query="上月销售额是多少") == "data"
+    assert resolve_experience_scene(general, user_query="这个项目的背景资料") == "knowledge"
+    assert resolve_experience_scene(general, user_query="供应商台账明细") == "data"

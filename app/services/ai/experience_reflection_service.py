@@ -20,7 +20,7 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 #: 允许的场景取值，与检索侧的 scene 对齐。
-ALLOWED_SCENES = frozenset({"assistant", "knowledge", "data"})
+ALLOWED_SCENES = frozenset({"assistant", "knowledge", "data", "law", "report", "issue"})
 
 #: 经验正文的长度上限，防止单条经验挤爆注入预算。
 MAX_DECISION_CHARS = 400
@@ -32,6 +32,8 @@ REFLECTION_SYSTEM_PROMPT = """你是对话系统的经验提炼器。给定一�
 - 只有「换一个同类问题，照这个做法能做得更好」时才值得提炼；
 - 答案里的事实、数字、结论都不是做法，绝对不要写进 decision；
 - 简单问答、闲聊、没有方法的轮次，返回 {"valuable": false}；
+- scene 只能是以下之一：assistant（通用）/ knowledge（文档检索）/ data（数据查证）/
+  law（法规条款查询）/ report（报告与材料撰写）/ issue（疑点与风险识别）；
 - query_pattern 要去掉具体时间、人名、数字（例如「上月销售额」写成「<时间>销售额」），
   这样同类问题才能匹配到同一条经验。
 

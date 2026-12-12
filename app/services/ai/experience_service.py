@@ -359,12 +359,39 @@ def should_demote(success_count: float, fail_count: float) -> bool:
 #: （实际 token 更少），也不要把上下文挤爆。
 _CHARS_PER_TOKEN = 2
 
+#: 经验场景。政府审计人员的实际工作面比「通用 / 知识 / 数据」宽得多：查法规、
+#: 写报告、找疑点是三类完全不同的工作，做法不能互相迁移——一条「怎么写整改建议」
+#: 的经验注入到「某条例第几条怎么规定」的提问上，只会干扰回答。
+ALLOWED_SCENES = frozenset({"assistant", "knowledge", "data", "law", "report", "issue"})
+
 #: turn_kind → 经验场景。assistant 是兜底：general 与未识别类型都归到通用助手。
 _SCENE_BY_TURN_KIND = {"knowledge": "knowledge", "data_query": "data"}
 
+#: 关键词 → 业务场景。检索侧不能调用 LLM（会吃首 token 延迟），只能按词面判断；
+#: 反思侧由模型给出更准的判定，两侧共用同一套场景枚举。
+_SCENE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("law", ("法规", "条例", "办法", "准则", "第几条", "法律责任", "处罚", "依据")),
+    ("report", ("写报告", "起草", "撰写", "汇报", "整改", "审计报告", "总结报告", "材料")),
+    ("issue", ("疑点", "异常", "风险", "问题线索", "违规", "舞弊", "不合规", "查什么问题")),
+    # 数据与知识两类也必须有关键词规则：只靠 turn_kind 时，一旦路由判成 general，
+    # 数据问题就会被归进 assistant，库里的数据经验永远检索不到。
+    ("data", ("销售额", "金额", "统计", "查询", "报表", "台账", "明细", "汇总", "多少",
+              "占比", "环比", "同比", "合计", "笔数")),
+    ("knowledge", ("资料", "文档", "档案", "背景", "记录", "制度文件", "会议纪要", "附件")),
+)
 
-def resolve_experience_scene(turn_decision: Any) -> str:
-    """把本轮决策映射成经验场景。"""
+
+def resolve_experience_scene(turn_decision: Any, *, user_query: str = "") -> str:
+    """把本轮提问映射成经验场景。
+
+    业务关键词优先于路由分类：审计人员问「某条例怎么规定」时路由仍是 knowledge，
+    但它的做法属于法规查询，与「从文档里找背景资料」不可互换。
+    """
+    text = str(user_query or "")
+    if text:
+        for scene, words in _SCENE_KEYWORDS:
+            if any(word in text for word in words):
+                return scene
     kind = str(getattr(turn_decision, "turn_kind", "") or "").strip().lower()
     return _SCENE_BY_TURN_KIND.get(kind, "assistant")
 
@@ -520,7 +547,7 @@ async def build_experience_injection(
         async with AsyncSessionLocal() as session:
             hits = await search_experiences(
                 session,
-                scene=resolve_experience_scene(turn_decision),
+                scene=resolve_experience_scene(turn_decision, user_query=user_query),
                 query=user_query,
                 tenant_scope=tenant_scope,
                 top_k=config["top_k"],
