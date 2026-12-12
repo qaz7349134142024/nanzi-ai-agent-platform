@@ -1,0 +1,243 @@
+"""离线反思：从一轮轨迹里提炼「做法的经验」，写成草稿待审。
+
+与摘要生成的关键区别：
+- 摘要记录「发生了什么」——事实，属于 L2 情景记忆；
+- 反思提炼「下次该怎么做」——方法，属于 L3 语义记忆。
+
+提示词必须把这条界线讲死，否则模型只会复述答案（"上月销售额是 120 万"），
+产出的"经验"没有任何复用价值，还会把事实污染进经验库。
+
+反回声室：注入过经验的轨迹不参与反思。否则系统会把自己注入的内容当作成功
+依据再提炼一次，形成自我强化。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+#: 允许的场景取值，与检索侧的 scene 对齐。
+ALLOWED_SCENES = frozenset({"assistant", "knowledge", "data"})
+
+#: 经验正文的长度上限，防止单条经验挤爆注入预算。
+MAX_DECISION_CHARS = 400
+MAX_PATTERN_CHARS = 200
+
+REFLECTION_SYSTEM_PROMPT = """你是对话系统的经验提炼器。给定一轮真实对话轨迹（用户问题、工具调用、最终回答、用户反馈），判断这一轮是否包含「下次可复用的做法」。
+
+判断标准：
+- 只有「换一个同类问题，照这个做法能做得更好」时才值得提炼；
+- 答案里的事实、数字、结论都不是做法，绝对不要写进 decision；
+- 简单问答、闲聊、没有方法的轮次，返回 {"valuable": false}；
+- query_pattern 要去掉具体时间、人名、数字（例如「上月销售额」写成「<时间>销售额」），
+  这样同类问题才能匹配到同一条经验。
+
+输出严格 JSON，不要 markdown 代码块，二选一：
+{"valuable": true, "scene": "assistant|knowledge|data", "intent": "简短意图归类", "query_pattern": "归一化问题模式", "decision": {"steps": "1-3 句可执行做法"}, "outcome": "本轮结果一句话"}
+{"valuable": false}
+"""
+
+
+def normalize_query_pattern(pattern: str) -> str:
+    """把问题模式收敛成可比较的形态：去空白、去标点、压到上限。"""
+    text = re.sub(r"\s+", "", str(pattern or ""))
+    text = re.sub(r"[，。、；：？！,.;:?!]", "", text)
+    return text[:MAX_PATTERN_CHARS]
+
+
+def should_reflect(
+    *,
+    has_feedback: bool,
+    tool_call_count: int,
+    experience_injected: bool,
+    status: str = "success",
+) -> bool:
+    """是否值得对这一轮做反思。
+
+    - 注入过经验的轮次直接跳过：防止把自己的注入当成成功依据再提炼；
+    - 需要显式反馈或至少一次工具调用：否则多半是闲聊，没有做法可提炼；
+    - 失败的轮次不提炼：失败往往是环境或权限问题，学到的"经验"是错的。
+    """
+    if experience_injected:
+        return False
+    if str(status or "").lower() != "success":
+        return False
+    return bool(has_feedback) or int(tool_call_count or 0) > 0
+
+
+def build_reflection_messages(trace: dict[str, Any]) -> list[Any]:
+    """构造反思请求消息。轨迹字段缺失时降级为空串，不抛错。"""
+    from app.services.ai.runtime.agentscope.messages import RuntimeContentBlock, RuntimeMessage
+
+    lines = [
+        f"用户问题：{trace.get('query') or ''}",
+        f"路由场景：{trace.get('scene') or trace.get('turn_kind') or 'assistant'}",
+        f"用户反馈：{trace.get('feedback') or '无'}",
+    ]
+
+    tool_steps = trace.get("tool_steps") or []
+    if tool_steps:
+        lines.append("工具调用序列：")
+        for index, step in enumerate(tool_steps[:12], 1):
+            lines.append(f"  {index}. {step}")
+    else:
+        lines.append("工具调用序列：无")
+
+    lines.append(f"最终回答：{str(trace.get('summary') or '')[:1500]}")
+
+    return [
+        RuntimeMessage(
+            role="system",
+            content=[RuntimeContentBlock(type="text", text=REFLECTION_SYSTEM_PROMPT)],
+        ),
+        RuntimeMessage(
+            role="user",
+            content=[RuntimeContentBlock(type="text", text="\n".join(lines))],
+        ),
+    ]
+
+
+def parse_reflection_payload(raw: str) -> Optional[dict[str, Any]]:
+    """解析模型输出，返回规范化后的经验；不值得提炼时返回 None。
+
+    模型常把 JSON 包在 ```json 里，或前后带解释语——用最外层花括号兜底截取，
+    而不是要求它严格只输出 JSON（要求越高，失败率越高）。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return None
+
+    match = re.search(r"\{[\s\S]*\}", text)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group())
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("valuable"):
+        return None
+
+    scene = str(data.get("scene") or "assistant").strip().lower()
+    if scene not in ALLOWED_SCENES:
+        scene = "assistant"
+
+    pattern = normalize_query_pattern(data.get("query_pattern") or "")
+    decision = data.get("decision")
+    if isinstance(decision, str):
+        decision = {"steps": decision}
+    if not isinstance(decision, dict) or not decision:
+        return None
+
+    # 只保留标量/列表值，避免模型塞进嵌套对象把 JSON 列撑爆
+    cleaned_decision: dict[str, Any] = {}
+    for key, value in decision.items():
+        if isinstance(value, (str, int, float, bool)):
+            cleaned_decision[str(key)] = str(value)[:MAX_DECISION_CHARS]
+        elif isinstance(value, list):
+            cleaned_decision[str(key)] = [str(item)[:200] for item in value[:10]]
+    if not cleaned_decision:
+        return None
+
+    return {
+        "scene": scene,
+        "intent": str(data.get("intent") or "")[:128],
+        "query_pattern": pattern,
+        "decision": cleaned_decision,
+        "outcome": str(data.get("outcome") or "")[:1000],
+    }
+
+
+async def reflect_and_store(
+    trace: dict[str, Any],
+    *,
+    db: Any = None,
+    tenant_scope: str = "default",
+) -> dict[str, Any]:
+    """对一轮轨迹做反思，值则落库为草稿。
+
+    返回 ``{"stored": bool, "reason": str, "experience_id": str | None}``。
+    任何异常都不抛出：这是后台增益任务，失败只意味着少一条经验。
+    """
+    from app.core.llm.client import get_llm_async
+    from app.services.ai.runtime.agentscope.chat import chat_client_from_handle
+
+    if not trace or not str(trace.get("query") or "").strip():
+        return {"stored": False, "reason": "empty_trace", "experience_id": None}
+
+    try:
+        llm = await get_llm_async(streaming=False, temperature=0.2)
+        if not llm:
+            return {"stored": False, "reason": "llm_unavailable", "experience_id": None}
+        chat_client = chat_client_from_handle(llm)
+        raw = await chat_client.generate_text(build_reflection_messages(trace))
+    except Exception as exc:
+        logger.warning("[Reflection] llm call failed: %s", exc)
+        return {"stored": False, "reason": f"llm_error: {exc}", "experience_id": None}
+
+    payload = parse_reflection_payload(raw)
+    if not payload:
+        return {"stored": False, "reason": "not_valuable", "experience_id": None}
+    if not payload["query_pattern"]:
+        return {"stored": False, "reason": "empty_pattern", "experience_id": None}
+
+    try:
+        return await _store_experience(payload, db=db, tenant_scope=tenant_scope)
+    except Exception as exc:
+        logger.warning("[Reflection] store failed: %s", exc)
+        return {"stored": False, "reason": f"store_error: {exc}", "experience_id": None}
+
+
+async def _store_experience(
+    payload: dict[str, Any],
+    *,
+    db: Any,
+    tenant_scope: str,
+) -> dict[str, Any]:
+    import uuid
+
+    from sqlalchemy import select
+
+    from app.models.experience import Experience
+    from app.services.ai.experience_service import compute_confidence
+
+    async def _run(session: Any) -> dict[str, Any]:
+        # 精确查重：同场景同模式已有条目就跳过。指纹化去重（含 decision 相似度）
+        # 属 P2-T2，这里先挡住最明显的重复写入。
+        existing = (
+            await session.execute(
+                select(Experience).where(
+                    Experience.scene == payload["scene"],
+                    Experience.query_pattern == payload["query_pattern"],
+                    Experience.tenant_scope == tenant_scope,
+                )
+            )
+        ).scalars().first()
+        if existing is not None:
+            return {"stored": False, "reason": "duplicate", "experience_id": str(existing.id)}
+
+        row = Experience(
+            id=str(uuid.uuid4()),
+            scene=payload["scene"],
+            intent=payload["intent"],
+            query_pattern=payload["query_pattern"],
+            decision=payload["decision"],
+            outcome=payload["outcome"],
+            feedback_type="up",
+            confidence=compute_confidence(0, 0),
+            status="draft",
+            tenant_scope=tenant_scope,
+            created_by="system:auto",
+        )
+        session.add(row)
+        await session.commit()
+        return {"stored": True, "reason": "ok", "experience_id": row.id}
+
+    if db is not None:
+        return await _run(db)
+    from app.core.orm import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        return await _run(session)
