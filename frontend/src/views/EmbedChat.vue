@@ -2531,6 +2531,72 @@
         </div>
       </div>
     </Teleport>
+    <!-- 点踩归因：原因标签面板（反馈本体已提交，这里只补归因维度） -->
+    <Teleport to="body">
+      <div
+        v-if="feedbackReasonPanel.visible"
+        class="fixed inset-0 z-[120] flex items-end justify-center bg-black/25 sm:items-center sm:p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="反馈原因"
+        @click.self="closeFeedbackReasonPanel"
+      >
+        <div class="w-full rounded-t-2xl border border-gray-200 bg-white p-4 shadow-2xl dark:border-gray-700 dark:bg-gray-800 sm:max-w-md sm:rounded-2xl">
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-medium text-gray-800 dark:text-gray-100">哪里不够好？</h3>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">可以多选，也可以直接跳过。</p>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭"
+              class="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+              @click="closeFeedbackReasonPanel"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+
+          <div v-if="feedbackReasonOptions.length" class="mt-3 flex flex-wrap gap-2">
+            <button
+              v-for="option in feedbackReasonOptions"
+              :key="option.value"
+              type="button"
+              class="rounded-full border px-3 py-1 text-xs transition-colors"
+              :class="feedbackReasonPanel.selected.includes(option.value)
+                ? 'border-primary bg-primary/10 text-primary'
+                : 'border-gray-200 text-gray-600 hover:border-gray-300 dark:border-gray-600 dark:text-gray-300'"
+              :aria-pressed="feedbackReasonPanel.selected.includes(option.value)"
+              @click="toggleFeedbackReason(option.value)"
+            >
+              {{ option.label }}
+            </button>
+          </div>
+          <p v-else class="mt-3 text-xs text-gray-400">原因选项暂时不可用，可直接跳过。</p>
+
+          <div class="mt-4 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              class="rounded-lg px-3 py-1.5 text-xs text-gray-500 hover:text-gray-700 dark:text-gray-400"
+              @click="closeFeedbackReasonPanel"
+            >
+              跳过
+            </button>
+            <button
+              type="button"
+              class="rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+              :style="{ backgroundColor: 'var(--primary-color, #1677ff)' }"
+              :disabled="!feedbackReasonPanel.selected.length || feedbackReasonSubmitting"
+              @click="submitFeedbackReasons"
+            >
+              {{ feedbackReasonSubmitting ? '提交中…' : '提交' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
     <!-- Modal: Add Command -->
     <div
       v-if="showAddModal"
@@ -12525,6 +12591,81 @@ const regenerate = async () => {
     return { content, files, clientRequestId, reusableResultId: null };
   });
 };
+// 点踩归因：原因标签面板。
+// 反馈本身已在 handleFeedback 里乐观提交并按 trace_id 落库，这里只补归因维度
+// （同 trace 再次 POST 会覆盖更新）；用户直接跳过也不影响主流程。
+const FEEDBACK_REASON_LIMIT = 5;
+const feedbackReasonOptions = ref<Array<{ value: string; label: string }>>([]);
+const feedbackReasonPanel = ref({
+  visible: false,
+  traceId: "",
+  messageId: "",
+  selected: [] as string[],
+});
+const feedbackReasonSubmitting = ref(false);
+
+const ensureFeedbackReasonOptions = async () => {
+  if (feedbackReasonOptions.value.length) return;
+  try {
+    const res = await axios.get("/api/portal/chat/feedback/reason-codes");
+    const list = res.data?.data;
+    if (Array.isArray(list) && list.length) {
+      feedbackReasonOptions.value = list;
+    }
+  } catch (error) {
+    // 字典拿不到时面板仍可关闭，不影响已经提交的二元反馈。
+    console.warn("Failed to load feedback reason codes", error);
+  }
+};
+
+const openFeedbackReasonPanel = async (msg: Message, traceId: string) => {
+  feedbackReasonPanel.value = {
+    visible: true,
+    traceId,
+    messageId: String(msg.id),
+    selected: [],
+  };
+  await ensureFeedbackReasonOptions();
+};
+
+const closeFeedbackReasonPanel = () => {
+  feedbackReasonPanel.value.visible = false;
+};
+
+const toggleFeedbackReason = (code: string) => {
+  const panel = feedbackReasonPanel.value;
+  const index = panel.selected.indexOf(code);
+  if (index >= 0) {
+    panel.selected.splice(index, 1);
+    return;
+  }
+  // 上限与后端 MAX_REASON_CODES 一致，避免提交后静默截断。
+  if (panel.selected.length >= FEEDBACK_REASON_LIMIT) return;
+  panel.selected.push(code);
+};
+
+const submitFeedbackReasons = async () => {
+  const panel = feedbackReasonPanel.value;
+  if (!panel.traceId || !panel.selected.length || feedbackReasonSubmitting.value) return;
+  feedbackReasonSubmitting.value = true;
+  try {
+    await axios.post("/api/portal/chat/feedback", {
+      trace_id: panel.traceId,
+      feedback: "down",
+      user_id: currentUser.value?.user_id || "anonymous",
+      reason_codes: [...panel.selected],
+      source: "explicit",
+    });
+    showToast("已记录具体原因，感谢反馈！", "success");
+    panel.visible = false;
+  } catch (error) {
+    console.error("Failed to submit feedback reasons", error);
+    showToast("原因提交失败，请稍后重试", "error");
+  } finally {
+    feedbackReasonSubmitting.value = false;
+  }
+};
+
 const handleFeedback = async (msg: Message, type: "up" | "down") => {
   const oldFeedback = msg.feedback;
   if (msg.feedback === type) {
@@ -12563,6 +12704,12 @@ const handleFeedback = async (msg: Message, type: "up" | "down") => {
     trace_id: msg.trace_id,
     feedback: msg.feedback,
   });
+
+  // 点踩后顺手问一句「哪里不好」：标签是经验闭环的输入，但跳过也不影响
+  // 已经提交的二元反馈。
+  if (type === "down" && msg.feedback === "down" && msg.trace_id) {
+    void openFeedbackReasonPanel(msg, msg.trace_id);
+  }
 };
 
 const openModelCallStats = async (msg: any) => {
