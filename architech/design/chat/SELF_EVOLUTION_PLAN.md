@@ -384,4 +384,42 @@ TTFT p95 −20%、重试率 < 2%、反馈覆盖率 ≥ 30%。
 
 ---
 
+### 9.5 本地验证环境（2026-12-12 实测可用）
+
+| 组件 | 容器 / 镜像 | 端口 | 结果 |
+| :--- | :--- | :--- | :--- |
+| PostgreSQL | `nanzi-pg` · `postgres:16-alpine` | 5432 | 132 个迁移按版本号数字序全部执行通过，91 张表 |
+| Redis Stack | `nanzi-redis` · `redis/redis-stack-server` | **6380** | `MODULE LIST` 含 search / ReJSON / timeseries / bf |
+
+启动：
+
+```bash
+docker run -d --name nanzi-pg -e POSTGRES_USER=nanzi -e POSTGRES_PASSWORD=nanzi_dev_pass \
+  -e POSTGRES_DB=nanzi -p 5432:5432 postgres:16-alpine
+docker run -d --name nanzi-redis -p 6380:6379 redis/redis-stack-server:latest
+```
+
+迁移（PG；注意必须按**版本号数字序**，直接 `ls` 的字典序会把 V10 排在 V2 前面）：
+
+```bash
+for f in $(ls db-prod-pg/V*.sql | sed 's#db-prod-pg/V\([0-9]*\)-.*#\1 &#' | sort -n | cut -d' ' -f2); do
+  python db-prod-pg/apply_sql.py "$f" --host 127.0.0.1 --port 5432 \
+    --user nanzi --password nanzi_dev_pass --database nanzi --yes
+done
+```
+
+两个踩过的坑：
+
+1. **6379 常被本地旧 Redis 占用**（版本低于 6 时不认 `HELLO`，会报
+   `unknown command 'HELLO'`）。因此 Redis Stack 映射到 6380，`.env` 里
+   `REDIS_PORT=6380`。
+2. **Windows 上 psycopg 异步不支持默认的 `ProactorEventLoop`**。采集脚本在
+   `__main__` 里按平台切到 `WindowsSelectorEventLoopPolicy`；**服务端不要跟着切**——
+   它要创建 docker/k8s 子进程，而 Selector 在 Windows 上不支持
+   `create_subprocess_*`，切了会把沙箱能力弄坏。
+
+`.env`（已被 `.gitignore` 忽略）需包含：
+`DATABASE_TYPE=postgresql`、`POSTGRES_HOST/PORT/DB/USER/PASSWORD`、
+`REDIS_HOST/PORT`、`ENCRYPTION_KEY`；`MYSQL_*` 留占位即可（PG 模式下不连接）。
+
 *文档版本：2026-12-12 ｜ 本文为方案文档，不含代码改动*

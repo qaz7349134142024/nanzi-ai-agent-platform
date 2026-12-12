@@ -265,4 +265,9 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
+    # Windows 默认的 ProactorEventLoop 不支持 psycopg 的异步模式。本脚本不创建子进程，
+    # 因此可以安全切到 Selector；服务端不做这个切换——它要跑 docker/k8s 子进程，而
+    # Selector 在 Windows 上不支持 create_subprocess_*，切了会把沙箱能力弄坏。
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     raise SystemExit(asyncio.run(main()))
