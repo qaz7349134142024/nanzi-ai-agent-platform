@@ -11,7 +11,7 @@
 -- 幂等：CREATE TABLE IF NOT EXISTS + COMMENT ON 可重复执行。
 
 CREATE TABLE IF NOT EXISTS "ai_experiences" (
-    "id" CHAR(36) PRIMARY KEY,
+    "id" VARCHAR(36) PRIMARY KEY,
     "scene" VARCHAR(64) NOT NULL,
     "intent" VARCHAR(128) NOT NULL DEFAULT '',
     "query_pattern" VARCHAR(512) NOT NULL DEFAULT '',

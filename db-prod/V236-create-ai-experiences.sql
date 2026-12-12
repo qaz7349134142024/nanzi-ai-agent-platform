@@ -21,7 +21,7 @@
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS `ai_experiences` (
-    `id` CHAR(36) NOT NULL COMMENT '主键',
+    `id` VARCHAR(36) NOT NULL COMMENT '主键',
     `scene` VARCHAR(64) NOT NULL COMMENT '场景: assistant/knowledge/data 或具体 agent',
     `intent` VARCHAR(128) NOT NULL DEFAULT '' COMMENT '意图归类',
     `query_pattern` VARCHAR(512) NOT NULL DEFAULT '' COMMENT '归一化后的问题模式, 用于相似召回',
