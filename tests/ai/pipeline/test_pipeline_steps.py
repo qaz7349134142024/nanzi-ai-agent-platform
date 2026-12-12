@@ -494,7 +494,9 @@ async def test_route_step_scopes_reusable_result_and_updates_turn_decision():
         chunks = [chunk async for chunk in RouteStep(service).run(context)]
 
     decision = context.shared_state["turn_decision"]
-    assert service.allowed_types == [None, {"knowledge"}]
+    # 路由确定 turn_kind 后一轮只解析一次，且必须带类型白名单重验。
+    # 早前那次「无白名单预解析」的结果必然被这一次覆盖，已合并掉（见 route_step 注释）。
+    assert service.allowed_types == [{"knowledge"}]
     assert decision.turn_kind == "knowledge"
     assert decision.reusable_result_mode == "reuse"
     assert decision.reusable_result_id == "knowledge-result-1"

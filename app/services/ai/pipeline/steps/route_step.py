@@ -80,15 +80,10 @@ class RouteStep(BasePipelineStep):
         else:
             if (shared_state or {}).get("clicked_reusable_reply"):
                 reusable_decision_query = f"{user_query}\n{CLICKED_REPLY_MARKER}"
-            if self.agent_service and hasattr(self.agent_service, "_resolve_reusable_result_decision"):
-                reusable_result_decision = await self.agent_service._resolve_reusable_result_decision(
-                    user_info=user_info,
-                    conversation_id=conversation_id,
-                    user_query=reusable_decision_query,
-                    preferred_result_id=context.reusable_result_id,
-                )
-            else:
-                reusable_result_decision = ReusableResultDecision(mode="none")
+            # 解析延后到路由确定 turn_kind 之后，且一轮只解析一次：原实现在这里先按
+            # 「无类型白名单」解析一遍，knowledge/data 轮次随后又带白名单重算一次，
+            # 前一次的双路 Redis 读必然被后一次覆盖，属纯重复开销。
+            reusable_result_decision = ReusableResultDecision(mode="none")
 
         route_messages, route_user_query = prepare_reusable_route_input(messages, user_query)
 
@@ -213,19 +208,24 @@ class RouteStep(BasePipelineStep):
             elif turn_decision.turn_kind == "data_query":
                 allowed_reusable_result_types = {"data"}
             if (
-                should_attempt_reusable_reuse(
-                    quick_result_followup=quick_result_followup,
-                    allowed_reusable_result_types=allowed_reusable_result_types,
-                )
+                not quick_result_followup
                 and self.agent_service
                 and hasattr(self.agent_service, "_resolve_reusable_result_decision")
             ):
+                # 路由已确定 turn_kind：knowledge/data 带类型白名单解析，其余场景沿用
+                # 「无白名单」口径——与原先路由前那次解析语义一致，只是合并为一次。
+                type_filtered = should_attempt_reusable_reuse(
+                    quick_result_followup=quick_result_followup,
+                    allowed_reusable_result_types=allowed_reusable_result_types,
+                )
                 reusable_result_decision = await self.agent_service._resolve_reusable_result_decision(
                     user_info=user_info,
                     conversation_id=conversation_id,
                     user_query=reusable_decision_query,
                     preferred_result_id=context.reusable_result_id,
-                    allowed_result_types=allowed_reusable_result_types,
+                    allowed_result_types=(
+                        allowed_reusable_result_types if type_filtered else None
+                    ),
                 )
 
             runner_reusable_result_id = None
