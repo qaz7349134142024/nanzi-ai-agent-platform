@@ -103,21 +103,36 @@ def build_reflection_messages(trace: dict[str, Any]) -> list[Any]:
 def parse_reflection_payload(raw: str) -> Optional[dict[str, Any]]:
     """解析模型输出，返回规范化后的经验；不值得提炼时返回 None。
 
-    模型常把 JSON 包在 ```json 里，或前后带解释语——用最外层花括号兜底截取，
-    而不是要求它严格只输出 JSON（要求越高，失败率越高）。
+    模型常把 JSON 包在 ```json 里，或前后带解释语，所以要求它严格只输出 JSON 会
+    显著提高失败率。但也不能用 ``\\{[\\s\\S]*\\}`` 一把抓：贪婪匹配会从第一个 ``{``
+    吃到最后一个 ``}``，一旦模型在 JSON 后补了说明文字或给了两个对象，整段就再也
+    解析不出来。这里对每个 ``{`` 起点做一次「从这里开始能解出完整对象吗」的尝试，
+    取第一个成功的。
     """
     text = str(raw or "").strip()
     if not text:
         return None
 
-    match = re.search(r"\{[\s\S]*\}", text)
-    if not match:
-        return None
-    try:
-        data = json.loads(match.group())
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(data, dict) or not data.get("valuable"):
+    decoder = json.JSONDecoder()
+    data: Any = None
+    fallback: Any = None
+    for match in re.finditer(r"\{", text):
+        try:
+            candidate, _end = decoder.raw_decode(text[match.start():])
+        except ValueError:
+            continue
+        if not isinstance(candidate, dict):
+            continue
+        # 模型常在正式答案前先给一个「格式示例」，那也是合法 JSON。用 valuable 键
+        # 区分「答案」与「示例」：只有答案才带这个字段。
+        if "valuable" in candidate:
+            data = candidate
+            break
+        if fallback is None:
+            fallback = candidate
+    if data is None:
+        data = fallback
+    if data is None or not data.get("valuable"):
         return None
 
     scene = str(data.get("scene") or "assistant").strip().lower()
@@ -293,7 +308,11 @@ async def _store_experience(
             )
         ).scalars().first()
         if existing is not None:
-            return {"stored": False, "reason": "duplicate", "experience_id": str(existing.id)}
+            if existing.decision == payload["decision"]:
+                return {"stored": False, "reason": "duplicate", "experience_id": str(existing.id)}
+            # 同模式但做法不同：静默判重会丢掉可能更好的做法，直接覆盖又会抹掉已审核
+            # 的结论。标为 conflict 交人工判断，不自动写入。
+            return {"stored": False, "reason": "conflict", "experience_id": str(existing.id)}
 
         row = Experience(
             id=str(uuid.uuid4()),

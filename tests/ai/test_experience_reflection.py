@@ -96,3 +96,25 @@ def test_build_messages_tolerates_missing_fields():
     messages = build_reflection_messages({})
     assert len(messages) == 2
     assert "工具调用序列：无" in messages[1].content[0].text
+
+
+def test_parse_handles_trailing_prose():
+    """JSON 后面补说明文字是最常见的输出形态，不能因此解析失败。"""
+    raw = '{"valuable": true, "query_pattern": "x", "decision": {"steps": "y"}}\n\n以上是提炼结果。'
+    payload = parse_reflection_payload(raw)
+    assert payload is not None
+    assert payload["query_pattern"] == "x"
+
+
+def test_parse_skips_unparseable_brace_before_real_json():
+    """模型先给个格式示例再说正事时，不能因为第一个 { 解不出就整体放弃。"""
+    raw = '示例 {"这不合法": "仅示意"} 实际结果：{"valuable": true, "query_pattern": "x", "decision": {"steps": "y"}}'
+    payload = parse_reflection_payload(raw)
+    assert payload is not None
+    assert payload["query_pattern"] == "x"
+
+
+def test_parse_trusts_first_valid_object():
+    """第一个能解析的对象就是答案：它说不可提炼，就不再往后找。"""
+    raw = '{"valuable": false} 后面还有 {"valuable": true, "query_pattern": "x"}'
+    assert parse_reflection_payload(raw) is None

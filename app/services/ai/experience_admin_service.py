@@ -30,6 +30,9 @@ _ACTION_TO_STATUS = {
     "reopen": "draft",
 }
 
+#: 分页上限。审核队列是人工处理级别的数据量，超过这个页数只可能是异常请求。
+MAX_PAGE = 1000
+
 
 def can_transition(current: str, target: str) -> bool:
     """当前状态能否转到目标状态。"""
@@ -92,6 +95,9 @@ async def list_experiences(
         conditions.append(Experience.scene == scene)
 
     page = max(1, int(page or 1))
+    # 上限不是防君子而是防慢查询：page 无上限时，一个 page=999999 的请求就会让
+    # 数据库先扫掉几十万行再丢弃。审核队列不会有这么多数据。
+    page = min(page, MAX_PAGE)
     size = min(max(1, int(size or 20)), 100)
 
     count_stmt = select(func.count()).select_from(Experience)
