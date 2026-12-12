@@ -9,6 +9,7 @@ import pytest
 
 from app.services.ai.experience_service import (
     DEFAULT_INJECTION_CONFIG,
+    select_within_budget,
     build_experience_suffix,
     format_experience_suffix,
     normalize_injection_config,
@@ -83,3 +84,21 @@ async def test_build_suffix_returns_empty_when_disabled(monkeypatch):
     )
     suffix = await build_experience_suffix(turn_decision=None, user_query="查上月销售额")
     assert suffix == ""
+
+
+def test_selected_items_are_exactly_what_gets_rendered():
+    """信用分配按 selected 取 ID；它必须与真正渲染进提示词的条目一致。
+
+    若按检索结果取 ID，预算只放得下 1 条时会返回 3 个 ID——记账分母虚增，
+    没进提示词的经验也被记上噪声证据。
+    """
+    experiences = [
+        {"id": "a", "query_pattern": "A", "decision": {"steps": "x" * 10}},
+        {"id": "b", "query_pattern": "B", "decision": {"steps": "y" * 500}},
+    ]
+    selected = select_within_budget(experiences, max_tokens=30)  # 约 60 字符预算
+    assert [item["id"] for item in selected] == ["a"]
+
+    text = format_experience_suffix(experiences, max_tokens=30)
+    assert "「A」" in text
+    assert "「B」" not in text

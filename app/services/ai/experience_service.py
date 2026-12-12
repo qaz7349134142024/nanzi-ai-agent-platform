@@ -138,12 +138,13 @@ async def search_experiences(
     from sqlalchemy import and_, or_
 
     evidence = Experience.success_count + Experience.fail_count
-    # 双条件生效：证据够 + 置信度够。人工审核过的经验豁免证据数——人审的意义
-    # 正是用人的判断替代尚不存在的数据；但它不豁免置信度，也不豁免后续负反馈。
-    effective = or_(
-        Experience.reviewed_at.isnot(None),
-        and_(
-            Experience.confidence >= min_confidence,
+    # 置信度门槛对所有人一视同仁：人工背书只豁免「证据数」，**不豁免「置信度」**。
+    # 若把 reviewed_at 放在 or 的顶层，一条人审通过后被负反馈拉到 0.4 的经验仍会被
+    # 注入——审核背书的是「数据缺失时的判断」，不是「数据变差后仍无条件相信」。
+    effective = and_(
+        Experience.confidence >= min_confidence,
+        or_(
+            Experience.reviewed_at.isnot(None),
             evidence >= MIN_EVIDENCE_COUNT,
         ),
     )
@@ -306,6 +307,63 @@ def _render_value(value: Any) -> str:
         return ""
 
 
+def _render_block(item: dict[str, Any]) -> str:
+    """渲染单条经验；无法渲染时返回空串。"""
+    decision = item.get("decision")
+    rendered = ""
+    if isinstance(decision, dict):
+        parts = [
+            f"{key}: {_render_value(value)}"
+            for key, value in decision.items()
+            if _render_value(value)
+        ]
+        rendered = "；".join(parts)
+    elif isinstance(decision, str):
+        rendered = decision.strip()
+    if not rendered:
+        return ""
+
+    pattern = str(item.get("query_pattern") or "").strip()
+    header = f"- 同类问题「{pattern}」的既往做法" if pattern else "- 既往做法"
+    return f"{header}：{rendered}"
+
+
+def select_within_budget(
+    experiences: Iterable[dict[str, Any]],
+    *,
+    max_tokens: int = DEFAULT_INJECTION_CONFIG["max_tokens"],
+) -> list[dict[str, Any]]:
+    """返回预算内**实际会被渲染**的条目（保持原顺序，超限即停）。
+
+    信用分配必须按这个结果取 ID：若按检索结果取，预算只放得下 1 条时会返回 3 个
+    ID，记账分母被虚增，没进提示词的经验也被记了账——那是纯噪声证据。
+    """
+    budget = max(0, int(max_tokens)) * _CHARS_PER_TOKEN
+    selected: list[dict[str, Any]] = []
+    used = 0
+    for item in experiences or []:
+        block = _render_block(item)
+        if not block:
+            continue
+        if used + len(block) > budget:
+            break
+        selected.append({**item, "_block": block})
+        used += len(block)
+    return selected
+
+
+def _render_suffix(selected: list[dict[str, Any]]) -> str:
+    if not selected:
+        return ""
+    body = "\n".join(str(item.get("_block") or "") for item in selected).strip()
+    if not body:
+        return ""
+    return (
+        "以下经验来自你此前在同一类问题上的成功做法，供参考（与当前事实冲突时以事实为准）：\n"
+        + body
+    )
+
+
 def format_experience_suffix(
     experiences: Iterable[dict[str, Any]],
     *,
@@ -316,38 +374,7 @@ def format_experience_suffix(
     超预算时**整条丢弃**而不是截断半句：半句经验比没有经验更危险，模型会按残缺
     的口径执行。
     """
-    if not experiences:
-        return ""
-
-    budget = max(0, int(max_tokens)) * _CHARS_PER_TOKEN
-    lines: list[str] = []
-    used = 0
-    for item in experiences:
-        decision = item.get("decision")
-        rendered = ""
-        if isinstance(decision, dict):
-            parts = [
-                f"{key}: {_render_value(value)}"
-                for key, value in decision.items()
-                if _render_value(value)
-            ]
-            rendered = "；".join(parts)
-        elif isinstance(decision, str):
-            rendered = decision.strip()
-        if not rendered:
-            continue
-
-        pattern = str(item.get("query_pattern") or "").strip()
-        header = f"- 同类问题「{pattern}」的既往做法" if pattern else "- 既往做法"
-        block = f"{header}：{rendered}"
-        if used + len(block) > budget:
-            break
-        lines.append(block)
-        used += len(block)
-
-    if not lines:
-        return ""
-    return "以下经验来自你此前在同一类问题上的成功做法，供参考（与当前事实冲突时以事实为准）：\n" + "\n".join(lines)
+    return _render_suffix(select_within_budget(experiences, max_tokens=max_tokens))
 
 
 async def load_injection_config() -> dict[str, Any]:
@@ -392,10 +419,13 @@ async def build_experience_injection(
         # 经验注入是增益项，失败绝不能影响本轮对话。
         return "", []
 
-    text = format_experience_suffix(hits, max_tokens=config["max_tokens"])
+    # 按「预算内实际渲染的条目」取 ID，而不是检索结果：否则记账分母虚增，
+    # 没进提示词的经验也会被记上一笔噪声证据。
+    selected = select_within_budget(hits, max_tokens=config["max_tokens"])
+    text = _render_suffix(selected)
     if not text:
         return "", []
-    return text, [str(item["id"]) for item in hits if item.get("id")]
+    return text, [str(item["id"]) for item in selected if item.get("id")]
 
 
 async def build_experience_suffix(
@@ -462,10 +492,17 @@ async def take_injected_ids(trace_id: str) -> list[str]:
         if not redis:
             return []
         key = _injected_ids_key(trace_id)
-        raw = await redis.get(key)
+        # GETDEL 才是原子的：GET + DEL 两步之间，并发的两次反馈会**都**读到同一份
+        # 清单并各记一次账，置信度就被刷高了。Redis 6.2+ 才有 GETDEL，低版本回退。
+        getdel = getattr(redis, "getdel", None)
+        if getdel is not None:
+            raw = await getdel(key)
+        else:
+            raw = await redis.get(key)
+            if raw:
+                await redis.delete(key)
         if not raw:
             return []
-        await redis.delete(key)
         data = json.loads(raw)
         return [str(item) for item in data] if isinstance(data, list) else []
     except Exception:
