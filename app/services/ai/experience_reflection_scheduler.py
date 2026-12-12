@@ -89,6 +89,41 @@ async def _mark_reflected(trace_id: str) -> None:
         return
 
 
+async def _is_rephrased_later(session: Any, row: Any) -> bool:
+    """该回合之后是否紧跟一条相似提问。
+
+    重问是比「点踩」更常见的负信号：用户不会专门去点踩，但会换句话再问一遍。
+    这样的回合不该拿来提炼——提炼出来的「做法」恰恰是没解决问题的那种。
+    """
+    from app.models.audit import AgentExecutionHistory
+    from app.services.ai.implicit_signal_service import detect_rephrase
+
+    if len(row) < 6:
+        return False
+    conversation_id, created_at, query = row[3], row[4], row[5]
+    if not conversation_id or created_at is None:
+        return False
+
+    try:
+        from sqlalchemy import select
+
+        next_query = (
+            await session.execute(
+                select(AgentExecutionHistory.query)
+                .where(
+                    AgentExecutionHistory.conversation_id == conversation_id,
+                    AgentExecutionHistory.created_at > created_at,
+                )
+                .order_by(AgentExecutionHistory.created_at)
+                .limit(1)
+            )
+        ).scalar()
+    except Exception:
+        return False
+
+    return detect_rephrase(query, next_query)
+
+
 async def run_reflection_sweep(
     *,
     limit: int = DEFAULT_SWEEP_LIMIT,
@@ -109,6 +144,9 @@ async def run_reflection_sweep(
                     AgentExecutionHistory.trace_id,
                     AgentExecutionHistory.status,
                     AgentExecutionHistory.feedback,
+                    AgentExecutionHistory.conversation_id,
+                    AgentExecutionHistory.created_at,
+                    AgentExecutionHistory.query,
                 )
                 .where(
                     AgentExecutionHistory.created_at >= since,
@@ -119,11 +157,25 @@ async def run_reflection_sweep(
             )
         ).all()
 
-    candidates = select_candidates(rows, limit=limit)
+        candidates = select_candidates(rows, limit=limit)
+        row_map = {str(row[0]): row for row in rows if row and row[0]}
+
+        # 重问检查在同一个 session 内完成，避免为每个候选重开连接。
+        rephrased: set[str] = set()
+        for trace_id in candidates:
+            row = row_map.get(trace_id)
+            if row is not None and await _is_rephrased_later(session, row):
+                rephrased.add(trace_id)
+
     processed = 0
     stored = 0
     skipped = 0
     for trace_id in candidates:
+        if trace_id in rephrased:
+            # 直接标记已处理：同一个被重问的回合不值得下次再算一遍。
+            await _mark_reflected(trace_id)
+            skipped += 1
+            continue
         if await _is_reflected(trace_id):
             skipped += 1
             continue
