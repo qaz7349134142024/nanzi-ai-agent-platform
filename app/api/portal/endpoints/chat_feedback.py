@@ -107,6 +107,15 @@ async def collect_feedback(
             user_id=request.user_id
         )
 
+    # 2.1 ChatBI 案例镜像进统一经验库（P1-T2）。开关默认关闭，失败不影响反馈。
+    if example is not None:
+        try:
+            from app.services.ai.chatbi_experience_mirror import mirror_chatbi_example
+
+            await mirror_chatbi_example(example, db=db)
+        except Exception as mirror_err:
+            logger.warning("[Feedback] chatbi mirror failed: %s", mirror_err)
+
     # 3. 信用分配：把这次结果结到本轮注入过的经验上（均摊），
     #    净负到量会自动退回草稿。记账失败绝不能让反馈接口失败。
     if request.feedback in ["up", "down"]:
