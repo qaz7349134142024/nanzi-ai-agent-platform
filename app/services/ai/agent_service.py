@@ -1985,22 +1985,9 @@ class AgentService:
         if execution_options and execution_options.get("ignore_ltm"):
             ignore_ltm = True
 
-        if not ignore_ltm and should_inject_ltm(early_turn_kind) and user_info:
-            u_id = user_info.get("user_id", user_info.get("id"))
-            if u_id:
-                try:
-                    from app.services.ai.memory_service import ltm_service
-                    ltm_data = await asyncio.wait_for(ltm_service.fetch_memory(str(u_id)), timeout=0.2)
-                    if ltm_data:
-                        import json
-                        ltm_formatted = json.dumps(ltm_data, ensure_ascii=False, indent=2)
-                        ltm_profile = AgentServicePrompts.ltm_memory_profile(ltm_formatted)
-                        ltm_loaded_data = ltm_data
-                        logger.info(f"[LTM] Successfully loaded memory profile for user {u_id}")
-                except Exception as ltm_err:
-                    logger.warning(f"[LTM] Failed to inject long-term memory for user {u_id}: {ltm_err}")
-
         memory_recall_hint: Optional[str] = None
+        preloaded_memories_text: Optional[str] = None
+
         if should_inject_memory_recall_hint(early_turn_kind):
             try:
                 from app.services.memory_config_service import MemoryConfigService
@@ -2011,58 +1998,92 @@ class AgentService:
             except Exception as mem_hint_err:
                 logger.warning("[Memory] Failed to inject cross-session recall hint: %s", mem_hint_err)
 
-        preloaded_memories_text: Optional[str] = None
-        if should_run_active_memory_preload(early_turn_kind) and user_info and user_query:
+        # LTM 画像与「主动记忆预加载」是两次独立的 Redis 往返（HASH 读 / 摘要索引
+        # 查询），原先串行执行等于在首 token 之前付两次 RTT。两者互不依赖，并发即可；
+        # 各自保留原有的异常降级，任一段失败只影响自己那一份上下文。
+        async def _load_ltm_profile() -> None:
+            nonlocal ltm_profile, ltm_loaded_data
+            if ignore_ltm or not should_inject_ltm(early_turn_kind) or not user_info:
+                return
             u_id = user_info.get("user_id", user_info.get("id"))
-            if u_id:
-                try:
-                    from app.services.memory_config_service import MemoryConfigService
-                    if await MemoryConfigService.get_bool("memory_service_enabled", True):
-                        from app.services.ai.tools.memory_search_tool import parse_date_from_query
-                        from app.services.ai.daily_summary_service import DailySummaryService
-                        from app.services.ai.memory_index_service import MemoryIndexService
+            if not u_id:
+                return
+            try:
+                from app.services.ai.memory_service import ltm_service
 
-                        uid = str(u_id)
-                        target_day = parse_date_from_query(user_query)
-                        preloaded_memories = []
+                ltm_data = await asyncio.wait_for(
+                    ltm_service.fetch_memory(str(u_id)),
+                    # 0.2s 是上限而非预期耗时：Redis 正常时远低于此。异常时宁可丢
+                    # 本轮的用户画像（降级为无 LTM），也不把整轮对话卡在这里。
+                    timeout=0.2,
+                )
+                if ltm_data:
+                    import json
 
-                        if target_day:
-                            d_summary, d_sessions = await asyncio.gather(
-                                DailySummaryService.get_daily_summary(uid, target_day),
-                                MemoryIndexService.list_session_summaries_for_day(uid, target_day),
+                    ltm_formatted = json.dumps(ltm_data, ensure_ascii=False, indent=2)
+                    ltm_profile = AgentServicePrompts.ltm_memory_profile(ltm_formatted)
+                    ltm_loaded_data = ltm_data
+                    logger.info(f"[LTM] Successfully loaded memory profile for user {u_id}")
+            except Exception as ltm_err:
+                logger.warning(f"[LTM] Failed to inject long-term memory for user {u_id}: {ltm_err}")
+
+        async def _load_active_memory_preload() -> None:
+            nonlocal preloaded_memories_text
+            if not should_run_active_memory_preload(early_turn_kind) or not user_info or not user_query:
+                return
+            u_id = user_info.get("user_id", user_info.get("id"))
+            if not u_id:
+                return
+            try:
+                from app.services.memory_config_service import MemoryConfigService
+                if await MemoryConfigService.get_bool("memory_service_enabled", True):
+                    from app.services.ai.tools.memory_search_tool import parse_date_from_query
+                    from app.services.ai.daily_summary_service import DailySummaryService
+                    from app.services.ai.memory_index_service import MemoryIndexService
+
+                    uid = str(u_id)
+                    target_day = parse_date_from_query(user_query)
+                    preloaded_memories = []
+
+                    if target_day:
+                        d_summary, d_sessions = await asyncio.gather(
+                            DailySummaryService.get_daily_summary(uid, target_day),
+                            MemoryIndexService.list_session_summaries_for_day(uid, target_day),
+                        )
+                        if d_summary:
+                            preloaded_memories.append(
+                                AgentServicePrompts.daily_summary_section(target_day, d_summary)
                             )
-                            if d_summary:
-                                preloaded_memories.append(
-                                    AgentServicePrompts.daily_summary_section(target_day, d_summary)
+                        if d_sessions:
+                            sess_lines = []
+                            for idx, s in enumerate(d_sessions, 1):
+                                sess_lines.append(
+                                    AgentServicePrompts.session_summary_line(idx, s)
                                 )
-                            if d_sessions:
+                            preloaded_memories.append(
+                                AgentServicePrompts.day_session_records(target_day, sess_lines)
+                            )
+                    else:
+                        is_recall_intent = any(w in user_query for w in AgentServicePrompts.RECALL_INTENT_KEYWORDS)
+                        if is_recall_intent:
+                            recent_sessions = await MemoryIndexService.list_summaries(uid, limit=3)
+                            if recent_sessions:
                                 sess_lines = []
-                                for idx, s in enumerate(d_sessions, 1):
+                                for idx, s in enumerate(recent_sessions, 1):
                                     sess_lines.append(
                                         AgentServicePrompts.session_summary_line(idx, s)
                                     )
                                 preloaded_memories.append(
-                                    AgentServicePrompts.day_session_records(target_day, sess_lines)
+                                    AgentServicePrompts.recent_sessions_section(sess_lines)
                                 )
-                        else:
-                            is_recall_intent = any(w in user_query for w in AgentServicePrompts.RECALL_INTENT_KEYWORDS)
-                            if is_recall_intent:
-                                recent_sessions = await MemoryIndexService.list_summaries(uid, limit=3)
-                                if recent_sessions:
-                                    sess_lines = []
-                                    for idx, s in enumerate(recent_sessions, 1):
-                                        sess_lines.append(
-                                            AgentServicePrompts.session_summary_line(idx, s)
-                                        )
-                                    preloaded_memories.append(
-                                        AgentServicePrompts.recent_sessions_section(sess_lines)
-                                    )
 
-                        if preloaded_memories:
-                            preloaded_memories_text = AgentServicePrompts.preloaded_memories(preloaded_memories)
-                            logger.info(f"[ActiveMemory] Successfully preloaded memory context for user {u_id}")
-                except Exception as recall_err:
-                    logger.warning(f"[ActiveMemory] Failed to preload memory context: {recall_err}", exc_info=True)
+                    if preloaded_memories:
+                        preloaded_memories_text = AgentServicePrompts.preloaded_memories(preloaded_memories)
+                        logger.info(f"[ActiveMemory] Successfully preloaded memory context for user {u_id}")
+            except Exception as recall_err:
+                logger.warning(f"[ActiveMemory] Failed to preload memory context: {recall_err}", exc_info=True)
+
+        await asyncio.gather(_load_ltm_profile(), _load_active_memory_preload())
 
         return ltm_profile, ltm_loaded_data, memory_recall_hint, preloaded_memories_text
 
