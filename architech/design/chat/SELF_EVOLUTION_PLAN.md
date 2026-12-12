@@ -345,11 +345,42 @@ gantt
 | [../AGENTSCOPE_RUNTIME.md](../AGENTSCOPE_RUNTIME.md) | P0-T5、P1-T4 涉及运行时的改动须遵守其事件映射契约 |
 | [../redis_key_design.md](../redis_key_design.md) | 记忆与统计新增 key 须在此登记 |
 
-### 9.3 未验证项（落地前必须先确认）
+### 9.3 部署侧待确认项
 
-1. 网关（`ds-api.yovole.com`）的 DeepSeek-V3.2 是否默认开启思考模式 —— 决定 P0 是否追加"显式下发 `thinking.type=disabled`"任务
-2. 该网关是否提供前缀缓存 —— 决定 P0-T1 的 `cache_input_tokens` 是否恒为 0，进而决定是否评估切回官方端点
-3. DeepSeek 带 tools 的多轮是否必须回传 `reasoning_content` —— 决定消息转换层是否需要保留 thinking 块
+> 2026-12-12 复核：实际接入的是 **vLLM 自部署的 Qwen 系模型**（provider 走
+> `legacy` 协议，思考开关经 `chat_template_kwargs.enable_thinking` 下发），原先
+> 针对第三方 DeepSeek 网关的三条已不再适用，替换如下。
+
+1. vLLM 启动是否带 `--enable-prefix-caching` —— 决定 ReAct 多轮的全量重发有没有
+   前缀缓存兜底；未开启时第 5 轮以后的首 token 会明显劣化
+2. vLLM 的 `--max-model-len` 实际值 —— 决定 `ai_models.context_size` 该填多少
+3. Qwen 系默认思考已确认开启（vLLM 官方文档即以 Qwen3 为例说明
+   `enable_thinking: false` 的用法），决定「新会话默认开启思考」是否应关闭
+
+### 9.4 P0-T1 / T6 执行手册
+
+**T1 基线采集**（需在有库的环境执行）
+
+```bash
+# 只跑 DB（安全，走索引）：整轮耗时、token、成功率、反馈覆盖率
+python scripts/collect_chat_baseline.py --days 7
+
+# 追加 Redis 的模型调用明细（会 SCAN 键空间，避开高峰期）
+python scripts/collect_chat_baseline.py --days 7 --redis --max-keys 2000 --out baseline.md
+```
+
+把输出的两张表替换回 §2.3 的「待采集」列，即得到可对比的基线。判定门槛见 §1.3：
+TTFT p95 −20%、重试率 < 2%、反馈覆盖率 ≥ 30%。
+
+**T6 模型注册配置**（在「系统管理 → 模型管理」里改，不写库）
+
+| 字段 | 应填 | 判据 |
+| :--- | :--- | :--- |
+| `context_size` | vLLM 的 `--max-model-len` 实际值 | 平台预算与服务端窗口不一致时，要么「平台以为还有空间、服务端已截断」，要么反过来浪费窗口 |
+| `max_output_tokens` | 该模型实际可用输出上限 | 为空时走上游默认，长回答可能被提前截断 |
+
+填完后 `agent_context_max_tokens`（默认 65536）应 ≤ `context_size`。若 vLLM 开到
+128k，需同步抬高该配置，否则平台仍按 64k 裁剪，窗口有一半用不上。
 
 ---
 
