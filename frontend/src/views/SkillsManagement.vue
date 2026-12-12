@@ -2664,6 +2664,15 @@ onUnmounted(() => {
         >
           <span class="whitespace-nowrap">显示指引</span>
         </button>
+        <!-- 经验审核入口：与「给所有人装技能」同档风险，用同一个权限判定 -->
+        <router-link
+          v-if="canManagePlatformSkills"
+          to="/dashboard/experience-review"
+          class="ml-auto hidden shrink-0 items-center rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-600 transition-colors hover:border-primary hover:text-primary dark:border-gray-700 dark:text-gray-300 sm:inline-flex"
+          title="审核自动沉淀的经验，通过后才会被注入对话"
+        >
+          经验审核
+        </router-link>
       </div>
     </div>
 

@@ -291,6 +291,14 @@ const router = createRouter({
           meta: { perm: 'menu:skills_management', userModeAllowed: true, title: '技能工作台' }
         },
         {
+          // 经验审核与「给所有人装技能」同档风险，复用 element:skills:admin；
+          // 不单独挂菜单项，入口在技能工作台内，避免为一个二线功能改菜单树与角色授权。
+          path: 'experience-review',
+          name: 'ExperienceReview',
+          component: () => import('../views/ExperienceReview.vue'),
+          meta: { perm: 'element:skills:admin', title: '经验审核' }
+        },
+        {
           path: 'mcp',
           name: 'McpManagement',
           component: () => import('../views/McpManagement.vue'),
