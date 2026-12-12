@@ -210,7 +210,39 @@ DEFAULT_INJECTION_CONFIG: dict[str, Any] = {
     "top_k": 3,
     "min_confidence": 0.6,
     "max_tokens": 800,
+    # 对照组占比。默认 0 = 不分组（全量注入）：分组是为了做效果对照，属于实验
+    # 行为，不该在没人决定的情况下把一部分用户排除在外。
+    "control_ratio": 0.0,
 }
+
+#: 对照组分桶数。1000 桶足够表达 0.1% 的精度，且桶内哈希分布均匀。
+_CONTROL_BUCKETS = 1000
+
+
+def is_control_group(conversation_id: str, *, ratio: float) -> bool:
+    """按会话哈希确定性地分流：返回 True 表示该会话不注入（对照组）。
+
+    用 sha1 而不是内置 ``hash()``：后者在进程间随机化，服务重启后同一个会话会
+    换到另一组，对照数据直接作废。
+
+    按会话而不是按回合分桶：同一会话里时注入时不注入，用户会感到回答质量飘忽，
+    而且组内方差变大、更难证明效果。
+    """
+    try:
+        bounded = max(0.0, min(1.0, float(ratio or 0.0)))
+    except (TypeError, ValueError):
+        bounded = 0.0
+    if bounded <= 0.0:
+        return False
+    if bounded >= 1.0:
+        return True
+    key = str(conversation_id or "").strip()
+    if not key:
+        return False
+
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()
+    bucket = int(digest[:8], 16) % _CONTROL_BUCKETS
+    return bucket < int(round(bounded * _CONTROL_BUCKETS))
 
 # --------------------------------------------------------------------------- #
 # 置信度与信用分配（P1-T7）
@@ -365,6 +397,9 @@ def normalize_injection_config(raw: Any) -> dict[str, Any]:
     confidence = data.get("min_confidence")
     if isinstance(confidence, (int, float)):
         config["min_confidence"] = max(0.0, min(1.0, float(confidence)))
+    control = data.get("control_ratio")
+    if isinstance(control, (int, float)):
+        config["control_ratio"] = max(0.0, min(1.0, float(control)))
     return config
 
 
@@ -463,6 +498,7 @@ async def build_experience_injection(
     turn_decision: Any,
     user_query: str,
     tenant_scope: str = "default",
+    conversation_id: str = "",
 ) -> tuple[str, list[str]]:
     """检索 + 渲染，返回 (提示词片段, 注入的经验 ID 列表)。
 
@@ -471,6 +507,11 @@ async def build_experience_injection(
     """
     config = await load_injection_config()
     if not config.get("enabled") or not str(user_query or "").strip():
+        return "", []
+
+    # 对照组：不注入、也不记录注入清单。清单是记账的前提，不记录就等于这次反馈
+    # 不会算到任何经验头上——这正是对照数据需要保持的干净状态。
+    if is_control_group(conversation_id, ratio=config.get("control_ratio", 0.0)):
         return "", []
 
     try:

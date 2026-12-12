@@ -9,6 +9,7 @@ import pytest
 
 from app.services.ai.experience_service import (
     DEFAULT_INJECTION_CONFIG,
+    is_control_group,
     select_within_budget,
     build_experience_suffix,
     format_experience_suffix,
@@ -39,6 +40,7 @@ def test_valid_config_is_parsed():
         "top_k": 5,
         "min_confidence": 0.8,
         "max_tokens": 1200,
+        "control_ratio": 0.0,
     }
 
 
@@ -102,3 +104,29 @@ def test_selected_items_are_exactly_what_gets_rendered():
     text = format_experience_suffix(experiences, max_tokens=30)
     assert "「A」" in text
     assert "「B」" not in text
+
+
+def test_control_group_off_by_default():
+    assert is_control_group("conv-1", ratio=0.0) is False
+
+
+def test_control_group_ratio_bounds():
+    assert is_control_group("conv-1", ratio=1.0) is True
+    assert is_control_group("conv-1", ratio=-1) is False
+
+
+def test_control_group_assignment_is_stable():
+    """确定性是硬要求：服务重启后同一会话必须仍在同一组，否则对照数据作废。"""
+    first = [is_control_group(f"conv-{i}", ratio=0.1) for i in range(50)]
+    second = [is_control_group(f"conv-{i}", ratio=0.1) for i in range(50)]
+    assert first == second
+
+
+def test_control_group_distribution_is_close_to_ratio():
+    sample = 2000
+    share = sum(is_control_group(f"conv-{i}", ratio=0.1) for i in range(sample)) / sample
+    assert 0.07 <= share <= 0.13
+
+
+def test_empty_conversation_is_never_control():
+    assert is_control_group("", ratio=0.5) is False
