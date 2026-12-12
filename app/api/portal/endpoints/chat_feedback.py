@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
 from pydantic import BaseModel
@@ -14,6 +15,8 @@ from app.utils.turn_feedback import (
     normalize_feedback_reason_codes,
     normalize_feedback_source,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -97,6 +100,19 @@ async def collect_feedback(
             feedback_type=request.feedback,
             user_id=request.user_id
         )
+
+    # 3. 信用分配：把这次结果结到本轮注入过的经验上（均摊），
+    #    净负到量会自动退回草稿。记账失败绝不能让反馈接口失败。
+    if request.feedback in ["up", "down"]:
+        try:
+            from app.services.ai.experience_credit_service import apply_credit
+
+            await apply_credit(
+                trace_id=request.trace_id,
+                positive=request.feedback == "up",
+            )
+        except Exception as credit_err:
+            logger.warning("[Feedback] experience credit failed: %s", credit_err)
 
     return {
         "code": 200, 

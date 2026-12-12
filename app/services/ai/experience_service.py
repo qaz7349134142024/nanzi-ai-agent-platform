@@ -361,16 +361,20 @@ async def load_injection_config() -> dict[str, Any]:
     return normalize_injection_config(raw)
 
 
-async def build_experience_suffix(
+async def build_experience_injection(
     *,
     turn_decision: Any,
     user_query: str,
     tenant_scope: str = "default",
-) -> str:
-    """检索 + 渲染，供提示词组装层直接调用。任何异常都降级为不注入。"""
+) -> tuple[str, list[str]]:
+    """检索 + 渲染，返回 (提示词片段, 注入的经验 ID 列表)。
+
+    ID 列表是信用分配的输入：回合结束后的反馈要按它归因，否则只能「所有经验
+    一起涨」。任何异常都降级为不注入且不记录。
+    """
     config = await load_injection_config()
     if not config.get("enabled") or not str(user_query or "").strip():
-        return ""
+        return "", []
 
     try:
         from app.core.orm import AsyncSessionLocal
@@ -386,6 +390,83 @@ async def build_experience_suffix(
             )
     except Exception:
         # 经验注入是增益项，失败绝不能影响本轮对话。
-        return ""
+        return "", []
 
-    return format_experience_suffix(hits, max_tokens=config["max_tokens"])
+    text = format_experience_suffix(hits, max_tokens=config["max_tokens"])
+    if not text:
+        return "", []
+    return text, [str(item["id"]) for item in hits if item.get("id")]
+
+
+async def build_experience_suffix(
+    *,
+    turn_decision: Any,
+    user_query: str,
+    tenant_scope: str = "default",
+) -> str:
+    """只要文本的兼容入口。"""
+    text, _ = await build_experience_injection(
+        turn_decision=turn_decision,
+        user_query=user_query,
+        tenant_scope=tenant_scope,
+    )
+    return text
+
+
+# --------------------------------------------------------------------------- #
+# 注入清单的运行时记录（信用分配的前置）
+# --------------------------------------------------------------------------- #
+
+#: 注入映射的存活时间。反馈通常在数分钟内到达，7 天足够覆盖「隔天回来补个反馈」；
+#: 过期即视为该轮不结账，代价只是少一份证据。
+_INJECTED_IDS_TTL_SECONDS = 7 * 24 * 3600
+_INJECTED_IDS_KEY = "nanzi:exp:injected:{trace_id}"
+
+
+def _injected_ids_key(trace_id: str) -> str:
+    return _INJECTED_IDS_KEY.format(trace_id=trace_id)
+
+
+async def remember_injected_ids(trace_id: str, ids: Iterable[str]) -> None:
+    """记录本轮注入了哪些经验。失败只丢一次归因，不影响对话。"""
+    id_list = [str(item) for item in (ids or []) if item]
+    if not trace_id or not id_list:
+        return
+    try:
+        from app.core.redis import get_redis
+
+        redis = await get_redis()
+        if not redis:
+            return
+        await redis.set(
+            _injected_ids_key(trace_id),
+            json.dumps(id_list, ensure_ascii=False),
+            ex=_INJECTED_IDS_TTL_SECONDS,
+        )
+    except Exception:
+        return
+
+
+async def take_injected_ids(trace_id: str) -> list[str]:
+    """读取并**删除**注入清单（一次性）。
+
+    先删后解析：同一回合若被重复反馈，只有一个调用能拿到归因，天然幂等——
+    这比在数据库上加标记更省，也避免「忘记检查标记」导致的重复记账。
+    """
+    if not trace_id:
+        return []
+    try:
+        from app.core.redis import get_redis
+
+        redis = await get_redis()
+        if not redis:
+            return []
+        key = _injected_ids_key(trace_id)
+        raw = await redis.get(key)
+        if not raw:
+            return []
+        await redis.delete(key)
+        data = json.loads(raw)
+        return [str(item) for item in data] if isinstance(data, list) else []
+    except Exception:
+        return []

@@ -392,12 +392,18 @@ class AssembleStep(BasePipelineStep):
         # 任何异常都降级为「不注入」——经验是增益项，绝不能因为它让本轮对话失败。
         experience_suffix = ""
         try:
-            from app.services.ai.experience_service import build_experience_suffix
+            from app.services.ai.experience_service import (
+                build_experience_injection,
+                remember_injected_ids,
+            )
 
-            experience_suffix = await build_experience_suffix(
+            experience_suffix, injected_ids = await build_experience_injection(
                 turn_decision=turn_decision,
                 user_query=str(context.user_query or shared_state.get("user_query") or ""),
             )
+            if injected_ids:
+                # 记下本轮注入清单，供回合结束后的反馈归因（信用分配）。
+                await remember_injected_ids(trace_id, injected_ids)
         except Exception:
             logger.debug("[Assemble] experience injection skipped", exc_info=True)
 
