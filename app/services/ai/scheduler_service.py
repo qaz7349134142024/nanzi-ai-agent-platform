@@ -1414,6 +1414,32 @@ async def _system_audit_log_maintenance_job():
         logger.error(f"❌ Failed to run system audit log partition maintenance: {e}", exc_info=True)
 
 
+async def _system_experience_reflection_job():
+    """系统级定时任务：把「有反馈的成功回合」提炼为经验草稿。
+
+    必须加分布式锁：多副本部署时否则每个实例都会扫同一批回合，LLM 调用成倍放大，
+    还会并发写同一批草稿。
+    """
+    logger.info("⏰ Starting experience reflection sweep...")
+    lock_key = f"lock:system_experience_reflection:{platform_now_naive().strftime('%Y%m%d%H%M')}"
+    if redis.redis_client is not None:
+        try:
+            if not await redis.redis_client.set(lock_key, "locked", ex=3600, nx=True):
+                logger.warning("⏩ Experience reflection skipped: lock already acquired by another node.")
+                return
+        except Exception as lock_err:
+            # 拿不到锁 ≠ 不能干活：这是日频任务，锁只为省掉多节点重复劳动。
+            logger.warning("[Reflection] lock unavailable, proceed anyway: %s", lock_err)
+
+    try:
+        from app.services.ai.experience_reflection_scheduler import run_reflection_sweep
+
+        stats = await run_reflection_sweep()
+        logger.info("✅ Experience reflection finished: %s", stats)
+    except Exception as exc:
+        logger.warning("❌ Experience reflection failed: %s", exc)
+
+
 async def _system_memory_consolidation_job():
     """
     系统级定时任务：每天凌晨对所有活跃用户的相似记忆进行合并整理与降噪。
@@ -2253,6 +2279,19 @@ class TaskSchedulerService:
                 _system_mcp_definition_probe_job,
                 CronTrigger(hour=4, minute=30, timezone=tz),
                 id="system_mcp_definition_probe",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=SYSTEM_JOB_MISFIRE_GRACE_TIME_SEC,
+            )
+
+            # 注册经验反思提炼任务，每日凌晨 5:00 运行
+            # 扫描「有反馈的成功回合」提炼为经验草稿；错开到 2:00-4:30 之外，
+            # 避免与其它夜间任务抢 DB IO 和模型配额。
+            self._scheduler.add_job(
+                _system_experience_reflection_job,
+                CronTrigger(hour=5, minute=0, timezone=tz),
+                id="system_experience_reflection",
                 replace_existing=True,
                 max_instances=1,
                 coalesce=True,
