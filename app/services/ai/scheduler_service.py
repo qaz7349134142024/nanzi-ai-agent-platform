@@ -1414,6 +1414,30 @@ async def _system_audit_log_maintenance_job():
         logger.error(f"❌ Failed to run system audit log partition maintenance: {e}", exc_info=True)
 
 
+async def _system_experience_forget_job():
+    """系统级定时任务：归档长期无新证据的经验。
+
+    与反思任务同样需要分布式锁——多副本同时改同一批行会互相覆盖 outcome 备注。
+    """
+    logger.info("⏰ Starting experience forgetting sweep...")
+    lock_key = f"lock:system_experience_forget:{platform_now_naive().strftime('%Y%m%d%H%M')}"
+    if redis.redis_client is not None:
+        try:
+            if not await redis.redis_client.set(lock_key, "locked", ex=3600, nx=True):
+                logger.warning("⏩ Experience forgetting skipped: lock already acquired by another node.")
+                return
+        except Exception as lock_err:
+            logger.warning("[Experience] forgot lock unavailable, proceed anyway: %s", lock_err)
+
+    try:
+        from app.services.ai.experience_maintenance_service import archive_stale_experiences
+
+        stats = await archive_stale_experiences()
+        logger.info("✅ Experience forgetting finished: %s", stats)
+    except Exception as exc:
+        logger.warning("❌ Experience forgetting failed: %s", exc)
+
+
 async def _system_experience_reflection_job():
     """系统级定时任务：把「有反馈的成功回合」提炼为经验草稿。
 
@@ -2292,6 +2316,18 @@ class TaskSchedulerService:
                 _system_experience_reflection_job,
                 CronTrigger(hour=5, minute=0, timezone=tz),
                 id="system_experience_reflection",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=SYSTEM_JOB_MISFIRE_GRACE_TIME_SEC,
+            )
+
+            # 注册经验过期归档任务，每日凌晨 6:00 运行
+            # 反思（5:00）之后跑：刚写入的草稿不该立刻被判过期，顺序反了会白跑。
+            self._scheduler.add_job(
+                _system_experience_forget_job,
+                CronTrigger(hour=6, minute=0, timezone=tz),
+                id="system_experience_forget",
                 replace_existing=True,
                 max_instances=1,
                 coalesce=True,

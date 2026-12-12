@@ -148,6 +148,12 @@ async def search_experiences(
             evidence >= MIN_EVIDENCE_COUNT,
         ),
     )
+    # 过期经验不再注入：生效过但 90 天没有新证据，多半是业务口径变了。
+    # use_count=0 的不过滤——它只是还没被用到，与时间无关。
+    fresh = or_(
+        Experience.use_count <= 0,
+        Experience.updated_at >= stale_cutoff(),
+    )
 
     result = await db.execute(
         select(Experience)
@@ -156,6 +162,7 @@ async def search_experiences(
             Experience.status == "approved",
             Experience.tenant_scope == tenant_scope,
             effective,
+            fresh,
         )
         .order_by(desc(Experience.confidence), desc(Experience.use_count))
         .limit(max(1, candidate_limit))
@@ -190,6 +197,41 @@ MIN_AUTO_CONFIDENCE = 0.6
 
 #: 净负证据达到该值即退回草稿，等人工复核。
 DEMOTE_NET_NEGATIVE = 3.0
+
+#: 生效过但长期没有新证据的经验视为过期。业务口径会变，旧做法可能已经是错的。
+STALE_TTL_DAYS = 90
+
+
+def stale_cutoff(*, ttl_days: int = STALE_TTL_DAYS, now: Any = None) -> Any:
+    """过期判定的时间界限：最后证据早于它即视为长期无新证据。
+
+    显式区分 None 与 0：`ttl_days or DEFAULT` 会把 0 当成「没传」而回退到 90 天，
+    调用方传 0 想表达「按最短周期判定」时会得到相反的结果。
+    """
+    from datetime import datetime, timedelta
+
+    reference = now if isinstance(now, datetime) else datetime.now()
+    days = STALE_TTL_DAYS if ttl_days is None else int(ttl_days)
+    return reference - timedelta(days=max(1, days))
+
+
+def is_stale(
+    *,
+    use_count: float,
+    updated_at: Any,
+    ttl_days: int = STALE_TTL_DAYS,
+    now: Any = None,
+) -> bool:
+    """经验是否已经过期。
+
+    ``use_count == 0`` 的**不判过期**：它可能只是还没被检索到（场景稀疏、刚建立），
+    与时间流逝无关。只有「生效过、后来再没人用」才说明它已经跟不上业务。
+    """
+    if float(use_count or 0.0) <= 0.0:
+        return False
+    if updated_at is None:
+        return False
+    return updated_at < stale_cutoff(ttl_days=ttl_days, now=now)
 
 
 def compute_confidence(success_count: float, fail_count: float) -> float:
