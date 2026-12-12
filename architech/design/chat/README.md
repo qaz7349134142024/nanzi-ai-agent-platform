@@ -6,6 +6,8 @@
 |------|------|
 | [CHAT_FLOW.md](./CHAT_FLOW.md) | 业务流：前端 → API → AgentService → Dispatcher → Executor → Runner；Redis 记忆、`memory_search`、权限 |
 | [PROMPT_LAYERS.md](./PROMPT_LAYERS.md) | 提示词流：`system_prompt` 栈、独立 system 消息、执行器追加、路由/意图 LLM |
+| [HISTORY_PRUNING.md](./HISTORY_PRUNING.md) | 历史裁剪与上下文预算 |
+| [SELF_EVOLUTION_PLAN.md](./SELF_EVOLUTION_PLAN.md) | 对话自进化演进方案：性能止血、反馈经验闭环、记忆 2.0、自主进化分阶段计划 |
 | [../AGENTSCOPE_RUNTIME.md](../AGENTSCOPE_RUNTIME.md) | AgentScope 事件映射、工具挂起恢复、AgentState |
 
 ## 相关文档（其他目录）
