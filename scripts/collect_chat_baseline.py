@@ -53,27 +53,35 @@ def _fmt(value: Optional[float], digits: int = 1, unit: str = "") -> str:
 
 
 async def _collect_db(days: int, rows: int) -> dict[str, Any]:
-    from app.core import database
-    from app.core.orm import AsyncSessionLocal
-    from app.models.audit import AgentExecutionHistory
+    try:
+        from app.core import database
+        from app.core.orm import AsyncSessionLocal
+        from app.models.audit import AgentExecutionHistory
 
-    await database.init_db()
+        await database.init_db()
+    except Exception as exc:
+        # 单段失败不拖垮整份报告：DB 不可用时仍应能采 Redis 那一半。
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
     since = datetime.now() - timedelta(days=days)
 
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(
-            select(
-                AgentExecutionHistory.execution_time_ms,
-                AgentExecutionHistory.prompt_tokens,
-                AgentExecutionHistory.completion_tokens,
-                AgentExecutionHistory.status,
-                AgentExecutionHistory.feedback,
+    try:
+        async with AsyncSessionLocal() as session:
+            result = await session.execute(
+                select(
+                    AgentExecutionHistory.execution_time_ms,
+                    AgentExecutionHistory.prompt_tokens,
+                    AgentExecutionHistory.completion_tokens,
+                    AgentExecutionHistory.status,
+                    AgentExecutionHistory.feedback,
+                )
+                .where(AgentExecutionHistory.created_at >= since)
+                .order_by(desc(AgentExecutionHistory.created_at))
+                .limit(rows)
             )
-            .where(AgentExecutionHistory.created_at >= since)
-            .order_by(desc(AgentExecutionHistory.created_at))
-            .limit(rows)
-        )
-        data = result.all()
+            data = result.all()
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
 
     durations: list[float] = []
     prompt_tokens: list[float] = []
@@ -112,6 +120,14 @@ async def _collect_db(days: int, rows: int) -> dict[str, Any]:
 
 
 async def _collect_redis(max_keys: int, per_key: int) -> dict[str, Any]:
+    """采集 Redis 明细；连接或命令失败都降级成 error 段，不中断整份报告。"""
+    try:
+        return await _collect_redis_impl(max_keys, per_key)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+async def _collect_redis_impl(max_keys: int, per_key: int) -> dict[str, Any]:
     from app.core.redis import get_redis
 
     redis = await get_redis()
@@ -177,16 +193,25 @@ def _render(db_stats: dict[str, Any], redis_stats: Optional[dict[str, Any]]) -> 
         "",
         "## 整轮指标（DB · ai_agent_execution_history）",
         "",
-        "| 指标 | 数值 | 说明 |",
-        "| :--- | :--- | :--- |",
-        f"| 采样轮次 | {db_stats['sampled_turns']} | 近 {db_stats['window_days']} 天 |",
-        f"| 成功率 | {_fmt((db_stats['success_rate'] or 0) * 100, 1, '%')} | 失败 {db_stats['failed_turns']} 轮 |",
-        f"| 整轮耗时 p50 | {_fmt(db_stats['duration_p50_ms'], 1, ' ms')} | execution_time_ms |",
-        f"| 整轮耗时 p95 | {_fmt(db_stats['duration_p95_ms'], 1, ' ms')} | 优化目标 −20% |",
-        f"| 平均输入 token | {_fmt(db_stats['avg_prompt_tokens'], 0)} | 含 system + 工具 schema |",
-        f"| 平均输出 token | {_fmt(db_stats['avg_completion_tokens'], 0)} | 思考模式下会显著偏高 |",
-        f"| 反馈覆盖率 | {_fmt((db_stats['feedback_coverage'] or 0) * 100, 1, '%')} | 阶段门槛 ≥ 30% |",
     ]
+
+    if db_stats.get("error"):
+        # 单段失败仍要出报告：否则 DB 短暂不可用会让 Redis 那半边的数据也拿不到。
+        lines.extend([f"> 采集失败：{db_stats['error']}", ""])
+    else:
+        lines.extend(
+            [
+                "| 指标 | 数值 | 说明 |",
+                "| :--- | :--- | :--- |",
+                f"| 采样轮次 | {db_stats['sampled_turns']} | 近 {db_stats['window_days']} 天 |",
+                f"| 成功率 | {_fmt((db_stats['success_rate'] or 0) * 100, 1, '%')} | 失败 {db_stats['failed_turns']} 轮 |",
+                f"| 整轮耗时 p50 | {_fmt(db_stats['duration_p50_ms'], 1, ' ms')} | execution_time_ms |",
+                f"| 整轮耗时 p95 | {_fmt(db_stats['duration_p95_ms'], 1, ' ms')} | 优化目标 −20% |",
+                f"| 平均输入 token | {_fmt(db_stats['avg_prompt_tokens'], 0)} | 含 system + 工具 schema |",
+                f"| 平均输出 token | {_fmt(db_stats['avg_completion_tokens'], 0)} | 思考模式下会显著偏高 |",
+                f"| 反馈覆盖率 | {_fmt((db_stats['feedback_coverage'] or 0) * 100, 1, '%')} | 阶段门槛 ≥ 30% |",
+            ]
+        )
 
     if redis_stats is not None:
         lines.extend(

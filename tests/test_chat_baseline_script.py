@@ -74,3 +74,11 @@ def test_render_shows_zero_cache_hit_explicitly():
     report = _render(_db_stats(), _redis_stats(cache_hit_rate=0.0))
     assert "0.0%" in report
     assert "前缀缓存命中率" in report
+
+
+def test_render_surfaces_db_error_without_keyerror():
+    """DB 段失败时只跳过表格，不能让整份报告崩掉——否则 Redis 那半边也白采。"""
+    report = _render({"error": "OperationalError: Can't connect to MySQL"}, None)
+    assert "采集失败" in report
+    assert "OperationalError" in report
+    assert "整轮耗时 p95" not in report
