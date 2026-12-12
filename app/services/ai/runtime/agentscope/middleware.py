@@ -252,48 +252,61 @@ def _is_async_iterable(obj: Any) -> bool:
 
 def _count_message_roles(messages: list) -> dict[str, int]:
     """统计 input 消息中每个角色的条数，便于可视化上下文构成。"""
-    roles: dict[str, int] = {}
-    try:
-        for msg in messages or []:
-            role = _safe_getattr(msg, "role", None) or "unknown"
-            roles[role] = roles.get(role, 0) + 1
-    except Exception:
-        pass
-    return roles
+    return _scan_input_messages(messages)[0]
+
+
+def _content_contains_marker(msg: Any, marker: str) -> bool:
+    """单条消息是否含指定标记。
+
+    content 可能是 str（纯文本消息），也可能是一组 TextBlock/dict。此前只按
+    block 处理，str 走 _safe_getattr(str, "text") 永远取不到值 → 漏检。
+    """
+    content = _safe_getattr(msg, "content", None)
+    if isinstance(content, str):
+        return bool(content) and marker in content
+    blocks = content if isinstance(content, list) else [content]
+    for block in blocks:
+        if isinstance(block, str):
+            if block and marker in block:
+                return True
+            continue
+        text = (
+            block.get("text", "") if isinstance(block, dict)
+            else _safe_getattr(block, "text", "")
+        )
+        if text and marker in text:
+            return True
+    return False
 
 
 def _contains_compaction(messages: list) -> bool:
     """判断 input 消息中是否包含早前对话的裁剪摘录标记。"""
-    if not messages:
-        return False
+    return _scan_input_messages(messages)[1]
+
+
+def _scan_input_messages(messages: list) -> tuple[dict[str, int], bool]:
+    """一次遍历同时产出「角色计数」与「是否含裁剪摘录」。
+
+    两者原先各自扫一遍全量消息：role 计数是 O(n)，compaction 还要对每条内容做
+    子串搜索（O(total chars)）。同一批消息在一次模型调用里只需扫一遍。
+    """
+    roles: dict[str, int] = {}
+    has_compaction = False
     try:
         from app.services.ai.context_compaction import COMPACTION_MARKER
     except Exception:
-        return False
+        COMPACTION_MARKER = None
+
     try:
-        for msg in messages:
-            content = _safe_getattr(msg, "content", None)
-            # content 可能是 str（纯文本消息），也可能是一组 TextBlock/dict。此前只按
-            # block 处理，str 走 _safe_getattr(str, "text") 永远取不到值 → 漏检。
-            if isinstance(content, str):
-                if content and COMPACTION_MARKER in content:
-                    return True
-                continue
-            blocks = content if isinstance(content, list) else [content]
-            for block in blocks:
-                if isinstance(block, str):
-                    if block and COMPACTION_MARKER in block:
-                        return True
-                    continue
-                text = (
-                    block.get("text", "") if isinstance(block, dict)
-                    else _safe_getattr(block, "text", "")
-                )
-                if text and COMPACTION_MARKER in text:
-                    return True
+        for msg in messages or []:
+            role = _safe_getattr(msg, "role", None) or "unknown"
+            roles[role] = roles.get(role, 0) + 1
+            # 命中一次即可，后续消息不再做内容搜索。
+            if COMPACTION_MARKER and not has_compaction:
+                has_compaction = _content_contains_marker(msg, COMPACTION_MARKER)
     except Exception:
         pass
-    return False
+    return roles, has_compaction
 
 
 def _extract_tool_calls_detail(content: Any) -> list[dict[str, Any]]:
@@ -371,6 +384,8 @@ async def _stream_with_stats(
     last_usage = None
     all_tool_names: list[str] = []
     all_tool_calls: list[dict[str, Any]] = []
+    _seen_tool_names: set[str] = set()
+    _seen_tool_calls: set[tuple[str, str]] = set()
     has_tool_calls = False
     full_text_chunks: list[str] = []
     full_reasoning_chunks: list[str] = []
@@ -383,10 +398,28 @@ async def _stream_with_stats(
         if _details:
             has_tool_calls = True
             for call in _details:
-                if not any(c["name"] == call["name"] and c["arguments"] == call["arguments"] for c in all_tool_calls):
+                name = str(call.get("name") or "")
+                # 判重走 set：此前对已收集的工具做线性 any() 比较，长回答 + 多工具时
+                # 每个 chunk 都要全表扫一遍，是 O(n^2)。arguments 是 dict，序列化成
+                # 稳定键（键排序）后可以哈希。
+                try:
+                    signature = (
+                        name,
+                        json.dumps(
+                            call.get("arguments"),
+                            sort_keys=True,
+                            ensure_ascii=False,
+                            default=str,
+                        ),
+                    )
+                except (TypeError, ValueError):
+                    signature = (name, str(call.get("arguments")))
+                if signature not in _seen_tool_calls:
+                    _seen_tool_calls.add(signature)
                     all_tool_calls.append(call)
-                if call["name"] not in all_tool_names:
-                    all_tool_names.append(call["name"])
+                if name not in _seen_tool_names:
+                    _seen_tool_names.add(name)
+                    all_tool_names.append(name)
         
         # 1. 提取当前 chunk 的 text 和 reasoning
         chunk_text = _safe_getattr(chunk, "text", "") or ""
@@ -590,8 +623,9 @@ class ModelCallStatsMiddleware(MiddlewareBase):
         if not context_size or context_size <= 0:
             context_size = physical_window
         # 各角色的消息条数统计（便于前端可视化上下文构成），以及是否包含早前对话的裁剪摘录。
-        message_roles: dict[str, int] = _count_message_roles(input_messages)
-        contains_compaction: bool = _contains_compaction(input_messages)
+        # 一次遍历同时产出：compaction 检测要对每条内容做子串搜索，分两遍扫等于
+        # 把同一批消息读两次。
+        message_roles, contains_compaction = _scan_input_messages(input_messages)
         token_memo = ModelInputTokenMemo()
         context_breakdown = await estimate_context_breakdown(
             current_model,
