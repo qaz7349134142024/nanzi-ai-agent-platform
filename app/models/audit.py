@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Text, DateTime, JSON, Float, BigInteger
+from sqlalchemy import Column, Integer, String, Text, DateTime, JSON, Float, BigInteger, Boolean
 from sqlalchemy.dialects import mysql
 from datetime import datetime
 from app.core.orm import Base
@@ -72,6 +72,13 @@ class AgentExecutionHistory(Base):
     # explicit=用户显式点赞/点踩，implicit=系统推断的隐式采纳（如重写后采用）。
     feedback_source = Column(String(16), nullable=True, comment='反馈来源: explicit, implicit')
     feedback_at = Column(DateTime, nullable=True, comment='反馈提交时间')
+    # 本轮注入了哪些经验：没有它，事后的反馈无从归因，信用分配会退化成
+    # 「所有经验一起涨」。credit_applied 是幂等标记——同一 trace 只结一次账，
+    # 防止重试或反复点赞把置信度顶穿。
+    injected_experience_ids = Column(JSON, nullable=True, comment='本轮注入的经验 ID 列表')
+    experience_credit_applied = Column(
+        Boolean, nullable=False, default=False, server_default="0", comment='是否已结经验信用账'
+    )
     # 回答该轮的智能体身份快照。历史表原本只落 agent_id，展示名靠实时查 ai_agents
     # 回填——智能体被删除、或当前用户看不到它时，已发生的对话会回溯性失去署名。
     # 这里在写入时刻固化一份；存量为 NULL 的行仍回落到 ai_agents 查询 + Redis 兜底。

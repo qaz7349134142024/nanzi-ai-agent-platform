@@ -135,13 +135,26 @@ async def search_experiences(
     if not scene or not str(query or "").strip():
         return []
 
+    from sqlalchemy import and_, or_
+
+    evidence = Experience.success_count + Experience.fail_count
+    # 双条件生效：证据够 + 置信度够。人工审核过的经验豁免证据数——人审的意义
+    # 正是用人的判断替代尚不存在的数据；但它不豁免置信度，也不豁免后续负反馈。
+    effective = or_(
+        Experience.reviewed_at.isnot(None),
+        and_(
+            Experience.confidence >= min_confidence,
+            evidence >= MIN_EVIDENCE_COUNT,
+        ),
+    )
+
     result = await db.execute(
         select(Experience)
         .where(
             Experience.scene == scene,
             Experience.status == "approved",
             Experience.tenant_scope == tenant_scope,
-            Experience.confidence >= min_confidence,
+            effective,
         )
         .order_by(desc(Experience.confidence), desc(Experience.use_count))
         .limit(max(1, candidate_limit))
@@ -162,6 +175,82 @@ DEFAULT_INJECTION_CONFIG: dict[str, Any] = {
     "min_confidence": 0.6,
     "max_tokens": 800,
 }
+
+# --------------------------------------------------------------------------- #
+# 置信度与信用分配（P1-T7）
+# --------------------------------------------------------------------------- #
+
+#: 自动生效所需的最小证据数。Beta 后验均值**挡不住**「一次成功」——1/1 的均值是
+#: 2/3≈0.67，已经高于 0.6 门槛，所以必须额外要求样本量。
+MIN_EVIDENCE_COUNT = 5
+
+#: 自动生效的置信度下限，与注入配置的默认 min_confidence 保持一致。
+MIN_AUTO_CONFIDENCE = 0.6
+
+#: 净负证据达到该值即退回草稿，等人工复核。
+DEMOTE_NET_NEGATIVE = 3.0
+
+
+def compute_confidence(success_count: float, fail_count: float) -> float:
+    """Beta(1,1) 先验的后验均值：(1+s)/(2+s+f)。
+
+    相比 s/(s+f)：n=0 时不会除零，且小样本天然被拉回 0.5 附近。
+    """
+    success = max(0.0, float(success_count or 0.0))
+    fail = max(0.0, float(fail_count or 0.0))
+    return round((1.0 + success) / (2.0 + success + fail), 4)
+
+
+def is_auto_effective(
+    confidence: float,
+    evidence_count: float,
+    *,
+    manually_reviewed: bool = False,
+) -> bool:
+    """能否自动进入注入候选（不含 status / scene 等其它门槛）。"""
+    if manually_reviewed:
+        return True
+    return (
+        float(evidence_count or 0.0) >= MIN_EVIDENCE_COUNT
+        and float(confidence or 0.0) >= MIN_AUTO_CONFIDENCE
+    )
+
+
+def credit_weight(experience_count: int) -> float:
+    """一次回合结果分摊给 k 条经验的权重。
+
+    均摊而不是全记：一次成功不能同时证明 5 条经验都对，否则注入得越多涨得越快，
+    会激励系统多注入。
+    """
+    count = int(experience_count or 0)
+    return round(1.0 / count, 6) if count > 0 else 0.0
+
+
+def accumulate_credit(
+    success_count: float,
+    fail_count: float,
+    *,
+    positive: bool,
+    weight: float,
+) -> tuple[float, float]:
+    """把一份信用累加到计数上，返回 (success, fail)。"""
+    success = max(0.0, float(success_count or 0.0))
+    fail = max(0.0, float(fail_count or 0.0))
+    share = max(0.0, float(weight or 0.0))
+    if positive:
+        return round(success + share, 6), fail
+    return success, round(fail + share, 6)
+
+
+def should_demote(success_count: float, fail_count: float) -> bool:
+    """净负证据是否已到该退回草稿的程度。
+
+    用「净负值」近似「连续纯负反馈」：只有累计值可用时无法判断严格连续性，
+    净负 3 份意味着失败显著多于成功，继续注入的期望收益已经为负。
+    """
+    success = max(0.0, float(success_count or 0.0))
+    fail = max(0.0, float(fail_count or 0.0))
+    return (fail - success) >= DEMOTE_NET_NEGATIVE
 
 #: 中文按 2 字符/token 估算，用于把 token 预算折成字符预算。宁可低估预算
 #: （实际 token 更少），也不要把上下文挤爆。

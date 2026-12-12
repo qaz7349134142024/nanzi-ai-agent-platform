@@ -31,12 +31,18 @@ class Experience(Base):
     feedback_type = Column(String(10), nullable=False, default="up", server_default="up")
     # 计数与置信度是经验能否被注入的依据：用过 30 次成功 28 次，与只用过 1 次，
     # 注入权重必须不同，单靠 up/down 无法表达。
-    use_count = Column(Integer, nullable=False, default=0, server_default="0")
-    success_count = Column(Integer, nullable=False, default=0, server_default="0")
-    fail_count = Column(Integer, nullable=False, default=0, server_default="0")
+    # 浮点而非整型：信用分配按 1/k 均摊（见 SELF_EVOLUTION_ARCHITECTURE.md §3.6），
+    # 整型会把 1/3 截断成 0，等于永远不记账。
+    use_count = Column(Float, nullable=False, default=0, server_default="0")
+    success_count = Column(Float, nullable=False, default=0, server_default="0")
+    fail_count = Column(Float, nullable=False, default=0, server_default="0")
     confidence = Column(Float, nullable=False, default=0.5, server_default="0.5")
     # 默认 draft：自动沉淀与用户反馈产生的经验一律先入草稿，人工审核后才可注入。
     status = Column(String(16), nullable=False, default="draft", server_default="draft")
+    # 人工背书标记：检索侧对证据不足的经验只放行人审过的那些。没有这列就只能靠
+    # confidence 数值去猜「谁是人审过的」，不可靠。
+    reviewed_by = Column(String(64), nullable=True, comment="人工审核人")
+    reviewed_at = Column(DateTime, nullable=True, comment="人工审核时间")
     source_trace_id = Column(String(64), nullable=True, comment="来源 trace")
     embedding_id = Column(String(64), nullable=True, comment="向量索引 ID")
     tenant_scope = Column(
