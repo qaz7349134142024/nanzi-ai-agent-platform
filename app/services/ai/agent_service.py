@@ -210,6 +210,63 @@ async def _persist_assistant_message_and_summary(
             await _merge_summary()
 
 
+async def _prime_turn_caches(
+    user_info: Optional[Dict[str, Any]],
+    required_user_id: Any,
+) -> None:
+    """并发预热本轮需要的三份进程内缓存。
+
+    三者写的是**互不相交**的缓存，彼此没有数据依赖，且每段都自带异常降级，
+    因此可以并发执行：串行 await 会让首 token 之前先付三次往返。
+
+    1) 「禁用公共技能」同步读缓存：原生 Read/Glob/Grep 与 /api/v1/chat/fs 的读判定
+       是同步函数，只能读进程内缓存；会话开始时先填一次，否则本轮的读判定会落在
+       "缓存未命中即放行"的窗口里。查询失败只降级放行，不影响会话。
+    2) 团队空间授权快照：`read_file` / `search_text` / `toml` 这类**同步**工具的路径
+       闸门只能读 `user_info["fs_acl"]`，会话开始时填一次，本轮才有得读。
+       失败按「没有任何团队空间」处理（fail-closed，最坏是读不到，不会越权）。
+    3) 平台技能管理权限（element:skills:admin）：create_skills(scope="global") 与
+       import_skill_from_sandbox(scope="global") 都是同步工具，只能读这份进程内缓存。
+       未预热时按无权限处理（fail-closed），失败只会让管理员这一次装不了平台技能。
+
+    契约：任一段失败**不得**影响其它两段，也不得向上抛出——否则会把一次预热失败
+    变成一轮对话失败。
+    """
+
+    async def _prime_forbidden_skill_cache() -> None:
+        try:
+            from app.services.ai.skills.policy import prime_forbidden_skill_cache
+
+            await prime_forbidden_skill_cache(required_user_id, max_age_seconds=0)
+        except Exception:
+            logger.debug("[AgentService] priming forbidden skill cache failed", exc_info=True)
+
+    async def _prime_fs_acl_snapshot() -> None:
+        try:
+            from app.services.fs_share_access import prime_acl_snapshot
+
+            await prime_acl_snapshot(user_info)
+        except Exception:
+            logger.debug("[AgentService] priming fs acl snapshot failed", exc_info=True)
+
+    async def _prime_platform_skill_admin_permission() -> None:
+        try:
+            from app.services.ai.skills.platform_admin import prime_platform_skill_admin
+
+            await prime_platform_skill_admin(user_info)
+        except Exception:
+            logger.debug(
+                "[AgentService] priming platform skill admin permission failed",
+                exc_info=True,
+            )
+
+    await asyncio.gather(
+        _prime_forbidden_skill_cache(),
+        _prime_fs_acl_snapshot(),
+        _prime_platform_skill_admin_permission(),
+    )
+
+
 def _public_agent_type(agent_config: Any) -> str:
     """Return a JSON-safe primary type, including compatibility for test/runtime shims."""
     raw_type = getattr(agent_config, "agent_type", AgentType.GENERAL)
@@ -1176,38 +1233,9 @@ class AgentService:
         # 入口把缺失身份降级为 anonymous 后继续执行。
         required_user_id = require_user_id(user_info)
 
-        # 预热「禁用公共技能」的同步读缓存：原生 Read/Glob/Grep 与 /api/v1/chat/fs 的读判定
-        # 是同步函数，只能读进程内缓存；会话开始时先填一次，否则本轮的读判定会落在
-        # "缓存未命中即放行"的窗口里。查询失败只降级放行，不影响会话（见 policy.prime_*）。
-        try:
-            from app.services.ai.skills.policy import prime_forbidden_skill_cache
-
-            await prime_forbidden_skill_cache(required_user_id, max_age_seconds=0)
-        except Exception:
-            logger.debug("[AgentService] priming forbidden skill cache failed", exc_info=True)
-
-        # 同理预热团队空间授权快照：`read_file` / `search_text` / `toml` 这类**同步**工具
-        # 的路径闸门只能读 `user_info["fs_acl"]`，会话开始时填一次，本轮才有得读。
-        # 失败按「没有任何团队空间」处理（fail-closed，最坏是读不到，不会越权）。
-        try:
-            from app.services.fs_share_access import prime_acl_snapshot
-
-            await prime_acl_snapshot(user_info)
-        except Exception:
-            logger.debug("[AgentService] priming fs acl snapshot failed", exc_info=True)
-
-        # 预热「平台技能管理权限」（element:skills:admin）：create_skills(scope="global") 与
-        # import_skill_from_sandbox(scope="global") 都是同步工具，只能读这份进程内缓存。
-        # 未预热时按无权限处理（fail-closed），所以这里失败只会让管理员这一次装不了平台技能，
-        # 不会把写平台库的闸门放开。
-        try:
-            from app.services.ai.skills.platform_admin import prime_platform_skill_admin
-
-            await prime_platform_skill_admin(user_info)
-        except Exception:
-            logger.debug(
-                "[AgentService] priming platform skill admin permission failed", exc_info=True
-            )
+        # 本轮三份进程内缓存（禁用技能 / 团队空间 ACL / 平台技能管理权限）并发预热。
+        # 各段失败互不影响、也不向上抛，契约与实现见 _prime_turn_caches。
+        await _prime_turn_caches(user_info, required_user_id)
 
         trace_id = str(uuid.uuid4())
         trace_buffer: List[AgentExecutionStep] = []
