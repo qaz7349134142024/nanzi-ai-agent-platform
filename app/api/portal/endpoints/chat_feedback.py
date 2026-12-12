@@ -75,16 +75,22 @@ async def collect_feedback(
             setattr(history, "feedback_source", None)
             setattr(history, "feedback_at", None)
         else:
-            setattr(
-                history,
-                "feedback_reason_codes",
-                normalize_feedback_reason_codes(request.reason_codes),
-            )
-            setattr(
-                history,
-                "feedback_source",
-                normalize_feedback_source(request.source) or "explicit",
-            )
+            codes = normalize_feedback_reason_codes(request.reason_codes)
+            source = normalize_feedback_source(request.source) or "explicit"
+            if not codes and new_feedback == "down":
+                # 用户点踩但没选原因时，从执行信号推断。推断不出就留空——
+                # 硬猜一个「答案不准」会让失败模式统计比「未知」更误导。
+                from app.services.ai.failure_attribution import infer_failure_codes
+
+                codes = infer_failure_codes(
+                    execution_time_ms=getattr(history, "execution_time_ms", None),
+                    answer_text=getattr(history, "summary", "") or "",
+                    timeline=getattr(history, "process_timeline", None),
+                )
+                if codes:
+                    source = "implicit"
+            setattr(history, "feedback_reason_codes", codes)
+            setattr(history, "feedback_source", source)
             setattr(history, "feedback_at", datetime.now())
         await db.commit()
     except Exception as e:
