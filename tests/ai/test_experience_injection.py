@@ -1,0 +1,85 @@
+"""经验注入闸门：默认关闭、预算控制、配置容错。
+
+注入会改变提示词，属于行为变更——默认必须关闭。预算超限时整条丢弃而非截断，
+因为半句经验会让模型按残缺口径执行，比没有经验更危险。
+"""
+from types import SimpleNamespace
+
+import pytest
+
+from app.services.ai.experience_service import (
+    DEFAULT_INJECTION_CONFIG,
+    build_experience_suffix,
+    format_experience_suffix,
+    normalize_injection_config,
+    resolve_experience_scene,
+)
+
+
+def test_scene_maps_turn_kind():
+    assert resolve_experience_scene(SimpleNamespace(turn_kind="knowledge")) == "knowledge"
+    assert resolve_experience_scene(SimpleNamespace(turn_kind="data_query")) == "data"
+    assert resolve_experience_scene(SimpleNamespace(turn_kind="general")) == "assistant"
+    assert resolve_experience_scene(None) == "assistant"
+
+
+def test_injection_is_disabled_by_default():
+    assert DEFAULT_INJECTION_CONFIG["enabled"] is False
+    assert normalize_injection_config("")["enabled"] is False
+    assert normalize_injection_config(None)["enabled"] is False
+
+
+def test_valid_config_is_parsed():
+    parsed = normalize_injection_config(
+        '{"enabled": true, "top_k": 5, "min_confidence": 0.8, "max_tokens": 1200}'
+    )
+    assert parsed == {
+        "enabled": True,
+        "top_k": 5,
+        "min_confidence": 0.8,
+        "max_tokens": 1200,
+    }
+
+
+def test_bad_field_falls_back_alone():
+    """一项写坏不应让整份配置失效。"""
+    partial = normalize_injection_config('{"enabled": true, "top_k": "abc"}')
+    assert partial["enabled"] is True
+    assert partial["top_k"] == DEFAULT_INJECTION_CONFIG["top_k"]
+
+
+def test_invalid_json_returns_defaults():
+    assert normalize_injection_config("{not json") == DEFAULT_INJECTION_CONFIG
+
+
+def test_format_returns_empty_without_experiences():
+    assert format_experience_suffix([]) == ""
+    assert format_experience_suffix(None or []) == ""
+
+
+def test_format_drops_whole_item_when_over_budget():
+    """超预算整条丢弃，不截半句。"""
+    experiences = [
+        {"query_pattern": "A", "intent": "", "decision": {"steps": "x" * 50}},
+        {"query_pattern": "B", "intent": "", "decision": {"steps": "y" * 500}},
+    ]
+    text = format_experience_suffix(experiences, max_tokens=60)  # 预算约 120 字符
+    assert "「A」" in text
+    assert "x" * 50 in text
+    assert "y" not in text
+
+
+def test_format_skips_decision_without_renderable_content():
+    assert format_experience_suffix([{"query_pattern": "A", "decision": {}}]) == ""
+
+
+@pytest.mark.asyncio
+async def test_build_suffix_returns_empty_when_disabled(monkeypatch):
+    async def fake_config():
+        return dict(DEFAULT_INJECTION_CONFIG)
+
+    monkeypatch.setattr(
+        "app.services.ai.experience_service.load_injection_config", fake_config
+    )
+    suffix = await build_experience_suffix(turn_decision=None, user_query="查上月销售额")
+    assert suffix == ""

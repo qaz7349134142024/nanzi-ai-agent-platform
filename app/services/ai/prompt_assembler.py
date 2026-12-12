@@ -113,6 +113,9 @@ class PromptAssemblyInput:
     turn_decision: Optional[TurnDecision] = None
     # 任务级约束原文：仅由本任务创建者设定，渲染为 system 末段的冲突裁决段。
     task_constraints: Optional[str] = None
+    # 经验注入片段（P1-T4）。放在 dynamic 段：经验随会话与反馈变化，进稳定前缀
+    # 会把任意一次经验更新都变成整个缓存前缀失效。
+    experience_suffix: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.prompt_layout_mode is not None:
@@ -516,6 +519,7 @@ def assemble_system_prompt(params: PromptAssemblyInput) -> AssembledSystemPrompt
                 # 会让任意一次成员调整都把整段可缓存前缀打穿（enabled 布局同样把它
                 # 当作 dynamic section）。
                 ("sub_agents_context", sub_agents_ctx),
+                ("experiences", params.experience_suffix),
                 (
                     "task_constraints",
                     AgentServicePrompts.task_constraints_block(params.task_constraints),

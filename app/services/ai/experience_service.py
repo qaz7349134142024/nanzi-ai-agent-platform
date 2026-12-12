@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Iterable, Optional
 
@@ -147,3 +148,155 @@ async def search_experiences(
     )
     rows = result.scalars().all()
     return rank_experiences(query, [_to_payload(row) for row in rows], top_k=top_k)
+
+
+# --------------------------------------------------------------------------- #
+# 注入闸门（P1-T4）
+# --------------------------------------------------------------------------- #
+
+#: 注入配置默认值。**默认关闭**：注入会改变提示词内容，属于行为变更，必须由
+#: 管理员显式开启；默认打开等于让所有人的对话结果悄悄变化。
+DEFAULT_INJECTION_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "top_k": 3,
+    "min_confidence": 0.6,
+    "max_tokens": 800,
+}
+
+#: 中文按 2 字符/token 估算，用于把 token 预算折成字符预算。宁可低估预算
+#: （实际 token 更少），也不要把上下文挤爆。
+_CHARS_PER_TOKEN = 2
+
+#: turn_kind → 经验场景。assistant 是兜底：general 与未识别类型都归到通用助手。
+_SCENE_BY_TURN_KIND = {"knowledge": "knowledge", "data_query": "data"}
+
+
+def resolve_experience_scene(turn_decision: Any) -> str:
+    """把本轮决策映射成经验场景。"""
+    kind = str(getattr(turn_decision, "turn_kind", "") or "").strip().lower()
+    return _SCENE_BY_TURN_KIND.get(kind, "assistant")
+
+
+def normalize_injection_config(raw: Any) -> dict[str, Any]:
+    """把配置值收敛成可用配置；非法项逐项回退默认，而不是整份丢弃。
+
+    配置来自 KV 表，可能被手工改坏（写成字符串、字段拼错）。逐项回退能保证
+    即使只有一项写错，其余设置仍然生效。
+    """
+    config = dict(DEFAULT_INJECTION_CONFIG)
+    data = raw
+    if isinstance(raw, str):
+        if not raw.strip():
+            return config
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return config
+    if not isinstance(data, dict):
+        return config
+
+    enabled = data.get("enabled")
+    if isinstance(enabled, bool):
+        config["enabled"] = enabled
+    for key in ("top_k", "max_tokens"):
+        value = data.get(key)
+        if isinstance(value, (int, float)) and value > 0:
+            config[key] = int(value)
+    confidence = data.get("min_confidence")
+    if isinstance(confidence, (int, float)):
+        config["min_confidence"] = max(0.0, min(1.0, float(confidence)))
+    return config
+
+
+def _render_value(value: Any) -> str:
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return ""
+
+
+def format_experience_suffix(
+    experiences: Iterable[dict[str, Any]],
+    *,
+    max_tokens: int = DEFAULT_INJECTION_CONFIG["max_tokens"],
+) -> str:
+    """把经验渲染成提示词片段。
+
+    超预算时**整条丢弃**而不是截断半句：半句经验比没有经验更危险，模型会按残缺
+    的口径执行。
+    """
+    if not experiences:
+        return ""
+
+    budget = max(0, int(max_tokens)) * _CHARS_PER_TOKEN
+    lines: list[str] = []
+    used = 0
+    for item in experiences:
+        decision = item.get("decision")
+        rendered = ""
+        if isinstance(decision, dict):
+            parts = [
+                f"{key}: {_render_value(value)}"
+                for key, value in decision.items()
+                if _render_value(value)
+            ]
+            rendered = "；".join(parts)
+        elif isinstance(decision, str):
+            rendered = decision.strip()
+        if not rendered:
+            continue
+
+        pattern = str(item.get("query_pattern") or "").strip()
+        header = f"- 同类问题「{pattern}」的既往做法" if pattern else "- 既往做法"
+        block = f"{header}：{rendered}"
+        if used + len(block) > budget:
+            break
+        lines.append(block)
+        used += len(block)
+
+    if not lines:
+        return ""
+    return "以下经验来自你此前在同一类问题上的成功做法，供参考（与当前事实冲突时以事实为准）：\n" + "\n".join(lines)
+
+
+async def load_injection_config() -> dict[str, Any]:
+    """读取注入配置；读取失败一律按默认（关闭）处理。"""
+    try:
+        from app.services.config_service import ConfigService
+
+        raw = await ConfigService.get("experience_inject_config", "")
+    except Exception:
+        return dict(DEFAULT_INJECTION_CONFIG)
+    return normalize_injection_config(raw)
+
+
+async def build_experience_suffix(
+    *,
+    turn_decision: Any,
+    user_query: str,
+    tenant_scope: str = "default",
+) -> str:
+    """检索 + 渲染，供提示词组装层直接调用。任何异常都降级为不注入。"""
+    config = await load_injection_config()
+    if not config.get("enabled") or not str(user_query or "").strip():
+        return ""
+
+    try:
+        from app.core.orm import AsyncSessionLocal
+
+        async with AsyncSessionLocal() as session:
+            hits = await search_experiences(
+                session,
+                scene=resolve_experience_scene(turn_decision),
+                query=user_query,
+                tenant_scope=tenant_scope,
+                top_k=config["top_k"],
+                min_confidence=config["min_confidence"],
+            )
+    except Exception:
+        # 经验注入是增益项，失败绝不能影响本轮对话。
+        return ""
+
+    return format_experience_suffix(hits, max_tokens=config["max_tokens"])

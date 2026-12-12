@@ -388,6 +388,19 @@ class AssembleStep(BasePipelineStep):
         user_info = user_info or {}
         task_constraints = str(user_info.get("task_constraints") or "").strip()
 
+        # 经验注入（P1-T4）：默认关闭，开启后按本轮 turn_kind 映射场景检索。
+        # 任何异常都降级为「不注入」——经验是增益项，绝不能因为它让本轮对话失败。
+        experience_suffix = ""
+        try:
+            from app.services.ai.experience_service import build_experience_suffix
+
+            experience_suffix = await build_experience_suffix(
+                turn_decision=turn_decision,
+                user_query=str(context.user_query or shared_state.get("user_query") or ""),
+            )
+        except Exception:
+            logger.debug("[Assemble] experience injection skipped", exc_info=True)
+
         assembly_input = PromptAssemblyInput(
             agent_system_prompt=agent_system_prompt,
             agent_config=agent_config,
@@ -408,6 +421,7 @@ class AssembleStep(BasePipelineStep):
             turn_decision=turn_decision,
             prompt_layout_mode=effective_layout_mode,
             task_constraints=task_constraints,
+            experience_suffix=experience_suffix,
         )
         assembled_prompt = assemble_system_prompt(assembly_input)
 
