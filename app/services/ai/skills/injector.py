@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from functools import partial
 import logging
 import os
 import re
@@ -110,6 +111,19 @@ def _looks_like_skill_followup_query(query: str) -> bool:
         return True
     q_lower = q.lower()
     return any(sig in q_lower for sig in _SKILL_FOLLOWUP_SIGNALS)
+
+
+async def _scan_relevant_skills_async(**kwargs: Any) -> List[Dict[str, Any]]:
+    """把同步技能扫描移出事件循环。
+
+    ``skill_resolver.scan_relevant_skills`` 整条链路是纯同步的：扫技能目录读文件 +
+    逐条词法打分 + 同源折叠。直接在事件循环里调用会阻塞**所有**并发会话的 SSE
+    推送——一个用户的技能扫描会让别人的流式输出同时卡住。这里挪到线程池，
+    结果与同步调用逐项等价，只是不再占用事件循环。
+    """
+    from app.services.ai.skill_resolver import scan_relevant_skills
+
+    return await asyncio.to_thread(partial(scan_relevant_skills, **kwargs))
 
 
 class SkillInjector:
@@ -847,7 +861,6 @@ class SkillInjector:
                 from app.services.ai.skill_resolver import (
                     is_main_general_agent,
                     load_skill_md_content,
-                    scan_relevant_skills,
                     should_scan_skills_for_query,
                     skill_filter_kwargs_from_config,
                 )
@@ -886,8 +899,10 @@ class SkillInjector:
                         scanned_skills = []
                         if should_scan_skills_for_query(clean_user_query):
                             lineage = await _get_lineage()
-                            scanned_skills = scan_relevant_skills(
-                                clean_user_query,
+                            # 扫描是同步目录 I/O + 词法打分，必须离开事件循环执行，
+                            # 否则并发会话的流式推送会被这一个用户卡住。
+                            scanned_skills = await _scan_relevant_skills_async(
+                                user_query=clean_user_query,
                                 user_info=user_info,
                                 exclude_ids=mounted_skill_ids,
                                 max_results=max_scan_results,
