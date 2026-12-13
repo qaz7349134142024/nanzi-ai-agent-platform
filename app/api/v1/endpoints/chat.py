@@ -2173,26 +2173,21 @@ async def create_chat_completion(
     if await hit_rate_limit(f"chat:completions:{chat_user_id}", CHAT_COMPLETION_RATE_LIMIT_PER_MINUTE):
         raise HTTPException(status_code=429, detail="对话请求过于频繁，请稍后再试")
 
-    # 归属守卫：拒绝把提问写进他人的会话。会话 ID 由客户端传入且换用户后可能残留，
-    # 不挡住就会出现「新用户把自己的轮次写进别人会话」的越界写入。
-    if completion_request.conversation_id and await _conversation_blocked_for_user(
-        db, chat_user_id, completion_request.conversation_id
-    ):
-        raise HTTPException(status_code=403, detail="该会话不属于当前用户")
+    # ---- 准备阶段并发化（P0-2：首 token 前的串行 DB/Redis 往返收敛）----
+    # 归属守卫、模型白名单、ACL 水合、资源快照、会话范围、工具超时这六路校验互相
+    # 没有数据依赖，原先串行执行等于把 5-6 次 DB/Redis 往返全部叠加在首 token 之前；
+    # 并发后总等待 = 最慢一路。均为只读操作，乱序完成不影响结果。
+    #
+    # 错误优先级保持与旧串行顺序一致：归属 403 → 白名单 403 → 参数校验 400。
+    # 每个原本共用 endpoint `db` 的任务改用独立短命 session：`db`（scope="function"）
+    # 是单个 AsyncSession，不允许并发使用；它此后不再承载查询，保留参数只为维持
+    # get_db_session 的既有依赖注入行为。
+    from app.core.orm import AsyncSessionLocal
 
     # Initialize Request Execution Options
     effective_execution_options = dict(completion_request.execution_options or {})
     # 资源范围只能由服务端会话快照决定，禁止客户端通过 execution_options 注入范围。
     effective_execution_options.pop("resource_scope", None)
-    # 模型白名单：只约束客户端显式注入的模型覆盖（智能体默认模型豁免）。
-    await _enforce_chat_model_whitelist(
-        db=db,
-        user_info=user_info,
-        chat_user_id=chat_user_id,
-        effective_execution_options=effective_execution_options,
-        agent_id=completion_request.agent_id,
-        version_id=completion_request.version_id,
-    )
     if "injected_context" in effective_execution_options:
         effective_execution_options["injected_context"] = sanitize_injected_context(
             effective_execution_options["injected_context"]
@@ -2213,24 +2208,116 @@ async def create_chat_completion(
     else:
         set_execution_options_context({}) # Clear/Default
 
+    async def _check_conversation_blocked() -> bool:
+        """归属守卫：拒绝把提问写进他人的会话。会话 ID 由客户端传入且换用户后可能残留，
+        不挡住就会出现「新用户把自己的轮次写进别人会话」的越界写入。"""
+        if not completion_request.conversation_id:
+            return False
+        async with AsyncSessionLocal() as session:
+            return await _conversation_blocked_for_user(
+                session, chat_user_id, completion_request.conversation_id
+            )
+
+    async def _check_model_whitelist() -> Optional[HTTPException]:
+        """模型白名单：只约束客户端显式注入的模型覆盖（智能体默认模型豁免）。
+        HTTPException 不在这里抛出而是带回主流程：错误优先级由主流程统一裁定。"""
+        try:
+            async with AsyncSessionLocal() as session:
+                await _enforce_chat_model_whitelist(
+                    db=session,
+                    user_info=user_info,
+                    chat_user_id=chat_user_id,
+                    effective_execution_options=effective_execution_options,
+                    agent_id=completion_request.agent_id,
+                    version_id=completion_request.version_id,
+                )
+        except HTTPException as exc:
+            return exc
+        return None
+
+    async def _hydrate_acl_safe() -> None:
+        # 团队空间附件鉴权依赖 `user_info["fs_acl"]`：必须在附件路径清洗之前水合快照，
+        # 否则合法团队文件附件会在入口侧被误杀；异常时降级不阻断对话。
+        try:
+            from app.services.fs_share_access import hydrate_acl_snapshot
+
+            async with AsyncSessionLocal() as session:
+                await hydrate_acl_snapshot(session, user_info)
+        except Exception as acl_err:
+            logger.warning("[Attachments] 团队空间 ACL 快照水合失败（已降级继续）: %s", acl_err)
+
+    async def _fetch_resource_snapshot_safe() -> tuple[Optional[Any], Dict[str, Any]]:
+        try:
+            from app.services.ai.accessible_resource_catalog import fetch_accessible_resource_snapshot
+
+            raw_numeric_user_id = user_info.get("user_id") or user_info.get("id")
+            numeric_user_id = int(raw_numeric_user_id) if raw_numeric_user_id is not None else None
+            async with AsyncSessionLocal() as session:
+                snapshot = await fetch_accessible_resource_snapshot(
+                    session,
+                    user_id=numeric_user_id,
+                    user_name=user_info.get("user_name") or user_info.get("username"),
+                    is_admin=user_info.get("role") == "admin",
+                )
+            return snapshot, snapshot.counts
+        except Exception as exc:  # 目录统计只用于可观测性，不能阻断聊天请求
+            logger.warning("Failed to load authorized resource counts for trace: %s", exc)
+            return None, {"status": "unavailable"}
+
+    async def _load_conversation_scope() -> Dict[str, Any]:
+        # 会话资源范围以服务端 Redis 为准，客户端只用于立即刷新 UI，不能伪造范围。
+        if not completion_request.conversation_id:
+            return {
+                "project_name": "",
+                "datasets": [],
+                "knowledge_bases": [],
+                "skills": [],
+                "mcp_tools": [],
+            }
+        return await ConversationResourceService.get(
+            chat_user_id,
+            completion_request.conversation_id,
+        )
+
+    (
+        conversation_blocked,
+        model_whitelist_error,
+        _acl_hydrated,
+        (accessible_resource_snapshot, authorized_resource_scope),
+        conversation_scope,
+        agent_max_toolcall_timeout_seconds,
+    ) = await asyncio.gather(
+        _check_conversation_blocked(),
+        _check_model_whitelist(),
+        _hydrate_acl_safe(),
+        _fetch_resource_snapshot_safe(),
+        _load_conversation_scope(),
+        load_agent_max_toolcall_timeout(),
+    )
+
+    # 归属守卫：拒绝把提问写进他人的会话（错误优先级最高，与旧串行顺序一致）。
+    if conversation_blocked:
+        raise HTTPException(status_code=403, detail="该会话不属于当前用户")
+    # 模型白名单拒绝次之。
+    if model_whitelist_error is not None:
+        raise model_whitelist_error
+
     validate_chat_completion_messages(
         completion_request.messages,
         completion_request.conversation_id,
     )
 
-    # 会话资源范围以服务端 Redis 为准，客户端只用于立即刷新 UI，不能伪造范围。
-    conversation_scope = {
-        "project_name": "",
-        "datasets": [],
-        "knowledge_bases": [],
-        "skills": [],
-        "mcp_tools": [],
-    }
-    if completion_request.conversation_id:
-        conversation_scope = await ConversationResourceService.get(
-            chat_user_id,
-            completion_request.conversation_id,
-        )
+    history = [msg.model_dump() for msg in completion_request.messages]
+    # Review C8 入口侧：`files[].url` 由客户端自报，`type=local_file` 不代表任何授权。
+    # 摘掉指向非当前用户可读资源的条目，避免非法绝对路径进入提示词与落库。
+    # 必须在 ACL 水合完成之后执行（见 _hydrate_acl_safe 注释）。
+    try:
+        from app.services.ai.attachment_guard import sanitize_attachment_paths
+
+        sanitize_attachment_paths(history, user_info, source="chat_completions")
+    except Exception as attachment_err:
+        logger.warning("[Attachments] 附件路径清洗失败（已跳过）: %s", attachment_err)
+
     if any(
         conversation_scope.get(key)
         for key in ("datasets", "knowledge_bases", "skills", "mcp_tools")
@@ -2242,26 +2329,6 @@ async def create_chat_completion(
         merge_request_metadata_dataset_ids,
         resolve_effective_metadata_dataset_ids,
     )
-
-    history = [msg.model_dump() for msg in completion_request.messages]
-    # 团队空间附件鉴权依赖 `user_info["fs_acl"]`：必须在附件路径清洗之前水合快照，
-    # 否则合法团队文件附件会在入口侧被误杀；异常时降级不阻断对话。
-    try:
-        from app.services.fs_share_access import hydrate_acl_snapshot
-
-        await hydrate_acl_snapshot(db, user_info)
-    except Exception as acl_err:
-        logger.warning("[Attachments] 团队空间 ACL 快照水合失败（已降级继续）: %s", acl_err)
-
-    # Review C8 入口侧：`files[].url` 由客户端自报，`type=local_file` 不代表任何授权。
-    # 摘掉指向非当前用户可读资源的条目，避免非法绝对路径进入提示词与落库。
-    try:
-        from app.services.ai.attachment_guard import sanitize_attachment_paths
-
-        sanitize_attachment_paths(history, user_info, source="chat_completions")
-    except Exception as attachment_err:
-        logger.warning("[Attachments] 附件路径清洗失败（已跳过）: %s", attachment_err)
-
 
     session_dataset_ids = [
         str(item.get("id"))
@@ -2318,24 +2385,8 @@ async def create_chat_completion(
                 },
             )
 
-    authorized_resource_scope: Dict[str, Any] = {"status": "unavailable"}
-    accessible_resource_snapshot = None
-    try:
-        from app.services.ai.accessible_resource_catalog import fetch_accessible_resource_snapshot
-
-        raw_numeric_user_id = user_info.get("user_id") or user_info.get("id")
-        numeric_user_id = int(raw_numeric_user_id) if raw_numeric_user_id is not None else None
-        accessible_resource_snapshot = await fetch_accessible_resource_snapshot(
-            db,
-            user_id=numeric_user_id,
-            user_name=user_info.get("user_name") or user_info.get("username"),
-            is_admin=user_info.get("role") == "admin",
-        )
-        authorized_resource_scope = accessible_resource_snapshot.counts
-    except Exception as exc:  # 目录统计只用于可观测性，不能阻断聊天请求
-        logger.warning("Failed to load authorized resource counts for trace: %s", exc)
-
-    agent_max_toolcall_timeout_seconds = await load_agent_max_toolcall_timeout()
+    # 资源快照 / 授权范围 / 工具超时已在前面的并发段完成（见 _fetch_resource_snapshot_safe
+    # 与 gather 的第六路）；这里只组装可观测性快照。
     request_observability = {
         "authenticated": True,
         "parameters_validated": True,

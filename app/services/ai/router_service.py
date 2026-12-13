@@ -686,9 +686,22 @@ thought 不超过 40 个汉字。只返回下列 JSON，不要 Markdown 或额�
         # 避免运营在配置页误改导致路由失准。
         system_prompt = self.COMPACT_SYSTEM_PROMPT
         agents_str = self._build_agents_context(routing_agents)
-        if knowledge_catalog is None:
-            # 目录摘要本来就在该路径加载；保留结构化快照，避免 LLM 返回
-            # KNOWLEDGE_BASE 后再次读取权限目录。
+
+        # 品牌名刷新与知识目录加载互不依赖：原先串行执行等于在路由 LLM 之前
+        # 多叠一次 DB/Redis 往返。品牌刷新先起后台任务，等目录加载完成后在
+        # prompt 组装前收口；refresh 失败仍按原语义传播（走路由兜底）。
+        from app.services.branding_settings_service import BrandingSettingsService
+
+        brand_refresh_task = asyncio.create_task(
+            BrandingSettingsService.refresh_prompt_brand_name_if_stale()
+        )
+
+        async def _ensure_knowledge_catalog() -> None:
+            nonlocal knowledge_catalog
+            if knowledge_catalog is not None:
+                # 目录摘要本来就在该路径加载；保留结构化快照，避免 LLM 返回
+                # KNOWLEDGE_BASE 后再次读取权限目录。
+                return
             knowledge_started = time.perf_counter()
             await emit_route_stage(
                 on_progress,
@@ -720,6 +733,8 @@ thought 不超过 40 个汉字。只返回下列 JSON，不要 Markdown 或额�
                 details="已完成授权知识资源检查",
                 execution_time_ms=(time.perf_counter() - knowledge_started) * 1000,
             )
+
+        await _ensure_knowledge_catalog()
         catalog_kwargs = {
             "user_id": user_id,
             "user_name": user_name,
@@ -737,12 +752,11 @@ thought 不超过 40 个汉字。只返回下列 JSON，不要 Markdown 或额�
             agents_metadata=routing_agents,
             early_context=early_context,
         )
-        
-        fallback_agent_name = self._resolve_fallback_agent_name(routing_agents)
-        from app.services.branding_settings_service import BrandingSettingsService
 
-        # 路由分诊是每次对话的必经入口，借此兜住多副本下的品牌名收敛
-        await BrandingSettingsService.refresh_prompt_brand_name_if_stale()
+        fallback_agent_name = self._resolve_fallback_agent_name(routing_agents)
+        # 路由分诊是每次对话的必经入口，借此兜住多副本下的品牌名收敛；
+        # 与目录加载并行的收口点：prompt 组装前必须拿到最新品牌名。
+        await brand_refresh_task
         formatted_prompt = (
             system_prompt
             .replace("{platform_brand_name}", BrandingSettingsService.get_prompt_brand_name())
