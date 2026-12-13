@@ -9,8 +9,10 @@
 golden 判的是「正确行为」而不是「实现」：断言写的是业务语义（问句 → 场景 /
 同义问题 → 命中同一条），不是内部函数的数值细节。
 
-规模从种子集渐进扩充（目标 100~200 条，SELF_EVOLUTION_PLAN P4-T3）。本文件
-纯函数层、不依赖 DB 与 Redis，本地与 CI 均可直接跑。
+规模（P4-T3）：场景 41 + 检索命中 3 + 兜底与纯函数 9。本轮把种子集扩到 53，
+继续扩充的新条目应优先从**生产查询日志的真实问句**里挑（合成问句代表不了
+真实措辞），每条入集前先跑真实函数验证再锁。本文件纯函数层、不依赖 DB 与
+Redis，本地与 CI 均可直接跑。
 """
 from dataclasses import dataclass
 
@@ -61,6 +63,43 @@ SCENE_GOLDEN = [
     # --- assistant：兜底 ---
     GoldenScene("你好呀", "assistant", "无关键词、无 turn_kind 时兜底"),
     GoldenScene("今天天气怎么样", "assistant", "闲聊不该被领域词误伤"),
+    # --- 扩充（P4-T3）：全部经真实函数验证后锁定 ---
+    # data：取数问句
+    GoldenScene("各科室上月差旅报销汇总", "data", "「报销+汇总」双命中，典型取数"),
+    GoldenScene("查一下医保基金收支明细", "data", "「医保+明细」"),
+    GoldenScene("全市非税收入排名前五的单位", "data", "「非税+排名」，无更高优先级场景词"),
+    GoldenScene("2023年一般公共预算执行数", "data", "「预算+执行数」"),
+    GoldenScene("专项资金拨付进度怎么样", "data", "「专项资金+拨付」"),
+    GoldenScene("公积金缴存基数调整后每月多缴多少", "data", "「公积金+缴存+多少」"),
+    GoldenScene("往来款账龄超一年的有多少笔", "data", "「往来款+多少+笔数」"),
+    GoldenScene("把凭证数量做个统计", "data", "「凭证+统计」"),
+    # law：问条文依据（词表顺序 law 最先，领域词让位）
+    GoldenScene("政府采购法第几条规定了验收", "law", "「第几条」问条文"),
+    GoldenScene("差旅费报销的依据是什么", "law", "「依据」优先于领域词「报销」（law 排在 data 前）"),
+    GoldenScene("预算科目设置的依据", "law", "「依据」优先于「预算」"),
+    GoldenScene("违规使用专项资金的处罚规定", "law", "「处罚」优先于 issue 词「违规」（law 最先）"),
+    # report：写材料
+    GoldenScene("起草一份整改通知书", "report", "「起草+整改」"),
+    GoldenScene("给领导写一份汇报材料", "report", "「汇报+材料」"),
+    GoldenScene("年度总结报告怎么写", "report", "「总结报告」"),
+    # 已知局限（锁现状并留痕）：「写成月报」类「写 + 报」分离形态不在 report
+    # 词表（词表只有 写报告/起草/撰写/汇报/整改/审计报告/总结报告/材料），
+    # 问句里的「预算」让 data 抢先命中。由 LLM 判定路径纠正；若后续把
+    # 「月报/周报」加入 report 词表，需连带更新此条期望。
+    GoldenScene("把本月预算执行情况写成月报", "data", "已知局限：'写成月报'无 report 词覆盖，'预算'让 data 抢先，由 LLM 判定纠正"),
+    # issue：找问题（词表顺序在 data 前，疑点/违规不被领域词抢走）
+    GoldenScene("筛选比对疑点数据", "issue", "「疑点」优先于 data 词「疑点数据」（issue 排在 data 前）"),
+    GoldenScene("查查有没有违规缴库", "issue", "「违规」优先于「缴库」（issue 排在 data 前）"),
+    GoldenScene("这个项目资金使用存在什么问题", "issue", "「存在什么问题」类问法"),
+    # knowledge：查资料
+    GoldenScene("翻一下会议纪要", "knowledge", "「会议纪要」"),
+    GoldenScene("上次审计项目的背景资料在哪", "knowledge", "「资料」"),
+    GoldenScene("把制度文件发我一份", "knowledge", "「制度文件」"),
+    GoldenScene("项目档案整理好了吗", "knowledge", "「档案」"),
+    # assistant：兜底
+    GoldenScene("谢谢", "assistant", "客套话兜底"),
+    GoldenScene("帮我打开计算器", "assistant", "工具请求无关键词兜底"),
+    GoldenScene("你叫什么名字", "assistant", "闲聊兜底"),
 ]
 
 
@@ -82,6 +121,12 @@ def test_scene_falls_back_to_turn_kind() -> None:
         turn_kind = "general"
 
     assert resolve_experience_scene(_TdGeneral(), user_query="那个事情咋样了") == "assistant"
+
+    class _TdUnknown:
+        turn_kind = "mystery_kind"
+
+    # 未知 turn_kind 同样兜底 assistant（映射表只认 knowledge/data_query）
+    assert resolve_experience_scene(_TdUnknown(), user_query="随便说说") == "assistant"
 
 
 # --------------------------------------------------------------------------- #
@@ -111,6 +156,15 @@ HIT_GOLDEN = [
             {"id": "exp_other", "query_pattern": "医保参保人数统计", "intent": "data", "confidence": 0.9},
         ),
         expected_top_id="exp_non_tax",
+    ),
+    # 占位符模式 + 置信度交叠：词面重合可以压过 10 个百分点的置信度差
+    GoldenHit(
+        query="2024年医保基金支出总额",
+        candidates=(
+            {"id": "exp_ph", "query_pattern": "<年份>医保基金支出总额怎么查", "intent": "data", "confidence": 0.75},
+            {"id": "exp_plain", "query_pattern": "医保基金收支统计", "intent": "data", "confidence": 0.85},
+        ),
+        expected_top_id="exp_ph",
     ),
 ]
 
