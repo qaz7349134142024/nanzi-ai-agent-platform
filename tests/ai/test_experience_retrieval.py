@@ -154,3 +154,19 @@ def test_anomaly_belongs_to_data_while_suspicion_belongs_to_issue():
     assert resolve_experience_scene(general, user_query="医保基金支出异常分析") == "data"
     assert resolve_experience_scene(general, user_query="这批数据有哪些疑点") == "issue"
     assert resolve_experience_scene(general, user_query="有没有围标串标的问题线索") == "issue"
+
+
+def test_real_audit_questions_from_live_fiscal_db():
+    """这些问句取自真实财政库（株洲市 2022 年非税收入）的探索过程。
+
+    两条都曾判错：「土地出让金…」当时没进 data 词表判成 assistant；
+    「交警罚款…有什么问题」因缺「有什么问题」判成 assistant。真实问句是校准
+    关键词的唯一可靠来源。
+    """
+    from types import SimpleNamespace
+
+    general = SimpleNamespace(turn_kind="general")
+    assert resolve_experience_scene(general, user_query="2022年株洲非税收入一共多少") == "data"
+    assert resolve_experience_scene(general, user_query="土地出让金是哪个单位收的") == "data"
+    assert resolve_experience_scene(general, user_query="非税收入里土地出让金占比") == "data"
+    assert resolve_experience_scene(general, user_query="交警罚款数据有什么问题") == "issue"
