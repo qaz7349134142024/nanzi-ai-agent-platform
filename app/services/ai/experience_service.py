@@ -394,11 +394,11 @@ _SCENE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def resolve_experience_scene(turn_decision: Any, *, user_query: str = "") -> str:
-    """把本轮提问映射成经验场景。
+def _keyword_scene(turn_decision: Any, user_query: str) -> str:
+    """关键词判定，仅作 LLM 不可用时的降级。
 
-    业务关键词优先于路由分类：审计人员问「某条例怎么规定」时路由仍是 knowledge，
-    但它的做法属于法规查询，与「从文档里找背景资料」不可互换。
+    关键词永远只能是兜底：真实问句（「那张单子是谁收的」「看下株洲的票据」）里
+    根本没有词表里的字眼，靠词面判断必然漏判，而漏判会让正确场景的经验检索不到。
     """
     text = str(user_query or "")
     if text:
@@ -407,6 +407,129 @@ def resolve_experience_scene(turn_decision: Any, *, user_query: str = "") -> str
                 return scene
     kind = str(getattr(turn_decision, "turn_kind", "") or "").strip().lower()
     return _SCENE_BY_TURN_KIND.get(kind, "assistant")
+
+
+def resolve_experience_scene(turn_decision: Any, *, user_query: str = "") -> str:
+    """同步版场景判定（纯关键词）。仅供不依赖 LLM 的旧调用点与降级使用。"""
+    return _keyword_scene(turn_decision, user_query)
+
+
+SCENE_CLASSIFY_PROMPT = """你是政府审计业务的问题分类器。判断用户的提问属于哪一类工作，只输出一个词。
+
+可选值：
+- data：数据查询与分析。取数、统计、比对、找指标异动，涵盖财政、财务、医保、
+  社保、公积金、非税、土地出让、专项资金等业务库
+- law：法规条款查询。问某部法规/条例/准则/办法怎么规定、依据是什么
+- report：报告与材料撰写。写审计报告、整改建议、汇报材料、总结
+- issue：找问题与风险判断。问有没有疑点、是否存在违规、问题线索
+- knowledge：查文档资料。翻项目档案、制度文件、会议纪要、背景材料
+- assistant：以上都不是的通用问答或闲聊
+
+只输出场景名本身，不要标点、不要解释。"""
+
+#: 场景判定结果的缓存时间。同一个问题反复出现时不必每次都问模型。
+_SCENE_CACHE_TTL_SECONDS = 7 * 24 * 3600
+_SCENE_CACHE_KEY = "nanzi:exp:scene:{digest}"
+
+
+def _scene_cache_key(user_query: str, scene: str) -> str:
+    digest = hashlib.sha1(
+        f"{scene}::{normalize_query_pattern(user_query)}".encode("utf-8")
+    ).hexdigest()
+    return _SCENE_CACHE_KEY.format(digest=digest)
+
+
+async def _get_cached_scene(user_query: str) -> str:
+    try:
+        from app.core.redis import get_redis
+
+        redis = await get_redis()
+        if not redis:
+            return ""
+        value = await redis.get(_scene_cache_key(user_query, ""))
+        scene = str(value or "").strip().lower()
+        return scene if scene in ALLOWED_SCENES else ""
+    except Exception:
+        return ""
+
+
+async def _cache_scene(user_query: str, scene: str) -> None:
+    try:
+        from app.core.redis import get_redis
+
+        redis = await get_redis()
+        if not redis:
+            return
+        await redis.set(
+            _scene_cache_key(user_query, ""), scene, ex=_SCENE_CACHE_TTL_SECONDS
+        )
+    except Exception:
+        return
+
+
+async def classify_scene_with_llm(user_query: str) -> str:
+    """用模型判断场景；不可用或解析失败时返回空串，由调用方降级。"""
+    text = str(user_query or "").strip()
+    if not text:
+        return ""
+    try:
+        from app.core.llm.client import get_llm_async
+        from app.services.ai.runtime.agentscope.chat import chat_client_from_handle
+        from app.services.ai.runtime.agentscope.messages import (
+            RuntimeContentBlock,
+            RuntimeMessage,
+        )
+
+        llm = await get_llm_async(streaming=False, temperature=0.0)
+        if not llm:
+            return ""
+        client = chat_client_from_handle(llm)
+        raw = await client.generate_text(
+            [
+                RuntimeMessage(
+                    role="system",
+                    content=[RuntimeContentBlock(type="text", text=SCENE_CLASSIFY_PROMPT)],
+                ),
+                RuntimeMessage(
+                    role="user",
+                    content=[RuntimeContentBlock(type="text", text=text[:500])],
+                ),
+            ]
+        )
+    except Exception:
+        return ""
+
+    answer = str(raw or "").strip().lower()
+    # 只认枚举值本身：模型偶尔会带上解释，取第一个出现的合法场景名。
+    for scene in ("data", "law", "report", "issue", "knowledge", "assistant"):
+        if scene in answer:
+            return scene
+    return ""
+
+
+async def resolve_experience_scene_async(
+    turn_decision: Any, *, user_query: str = ""
+) -> str:
+    """场景判定主入口：**先由模型判断**，关键词只作降级。
+
+    判定结果按问题模式缓存（7 天）：同一个问题反复出现时不必每次问模型，
+    否则每轮对话都要多一次 LLM 调用。
+    """
+    text = str(user_query or "").strip()
+    if not text:
+        return _keyword_scene(turn_decision, "")
+
+    cached = await _get_cached_scene(text)
+    if cached:
+        return cached
+
+    scene = await classify_scene_with_llm(text)
+    if scene:
+        await _cache_scene(text, scene)
+        return scene
+
+    # 模型不可用（缺 Key、超时、解析失败）才退回关键词，保证注入链路不中断。
+    return _keyword_scene(turn_decision, text)
 
 
 def normalize_injection_config(raw: Any) -> dict[str, Any]:
@@ -560,7 +683,7 @@ async def build_experience_injection(
         async with AsyncSessionLocal() as session:
             hits = await search_experiences(
                 session,
-                scene=resolve_experience_scene(turn_decision, user_query=user_query),
+                scene=await resolve_experience_scene_async(turn_decision, user_query=user_query),
                 query=user_query,
                 tenant_scope=tenant_scope,
                 top_k=config["top_k"],
