@@ -1369,6 +1369,35 @@ async def export_image_usage_stats(
 _FEEDBACK_REASON_SCAN_LIMIT = 20000
 
 
+@router.get("/experience-metrics")
+async def get_experience_metrics_endpoint(
+    period: str = Query("week", pattern="^(today|week|month)$"),
+    start_date: Optional[str] = Query(None, description="开始日期 YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="结束日期 YYYY-MM-DD"),
+    user: dict = Depends(require_api_key),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """经验效果看板：注入率、处理组/对照组正反馈率、经验库健康度、反思抽检不合格率。
+
+    处理组显著高于对照组（≥5pp）才算注入有效；两者接近说明经验没起作用，
+    先怀疑提炼质量而不是继续放量。对照组判定按会话哈希确定性重算，历史轮次
+    无论何时发生都能正确归组。
+    """
+    from app.services.ai.experience_metrics_service import get_experience_metrics
+
+    admin_flag = is_admin(user)
+    range_start, range_end = _resolve_stats_window(period, start_date, end_date)
+    return {
+        "code": 200,
+        "data": await get_experience_metrics(
+            db,
+            start=range_start,
+            end=range_end,
+            username=None if admin_flag else user["user_name"],
+        ),
+    }
+
+
 @router.get("/chat-feedback-stats")
 async def get_chat_feedback_stats(
     period: str = Query("week", pattern="^(today|week|month)$"),
