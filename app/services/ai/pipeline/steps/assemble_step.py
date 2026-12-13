@@ -400,6 +400,11 @@ class AssembleStep(BasePipelineStep):
             experience_suffix, injected_ids = await build_experience_injection(
                 turn_decision=turn_decision,
                 user_query=str(context.user_query or shared_state.get("user_query") or ""),
+                # 个人经验边界：公共经验 + 本人经验可见；取值口径与全链路一致
+                # （user_id 缺失时回退 id，再缺失则不传 → 只看公共集，fail-closed）。
+                owner_scope=str(
+                    (user_info or {}).get("user_id") or (user_info or {}).get("id") or ""
+                ).strip() or None,
                 conversation_id=str(context.conversation_id or ""),
             )
             if injected_ids:

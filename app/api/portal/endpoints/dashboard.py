@@ -1398,6 +1398,20 @@ async def get_experience_metrics_endpoint(
     }
 
 
+@router.get("/heartbeat-report")
+async def get_heartbeat_report_endpoint(
+    user: dict = Depends(require_api_key),
+):
+    """心跳复盘报告（P3-T2）：最新一份周度聚合（无报告时返回 null）。
+
+    报告由反思调度器按周生成并写入 KV；本接口只读，不触发重算。
+    """
+    from app.services.ai.heartbeat_review_service import _load_stored_report
+
+    report = await _load_stored_report()
+    return {"code": 200, "data": report}
+
+
 @router.get("/chat-feedback-stats")
 async def get_chat_feedback_stats(
     period: str = Query("week", pattern="^(today|week|month)$"),

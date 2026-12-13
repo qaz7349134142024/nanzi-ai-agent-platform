@@ -65,6 +65,71 @@ const ltmForm = ref({
 const showDeleteLtmConfirm = ref(false)
 const ltmKeyToDelete = ref('')
 
+// 结构化事实（P2-T5 用户可见可删）
+interface MyFact {
+    id: number
+    subject: string
+    content: string
+    fact_type: string
+    confidence: number
+    source: string
+    updated_at: string | null
+    last_used_at: string | null
+}
+const myFacts = ref<MyFact[]>([])
+const factsLoading = ref(false)
+const showDeleteFactConfirm = ref(false)
+const factIdToDelete = ref(0)
+const factSubjectToDelete = ref('')
+const FACT_TYPE_LABELS: Record<string, string> = {
+    preference: '偏好',
+    constraint: '约束',
+    environment: '环境',
+    profile: '背景'
+}
+const factTypeLabel = (t: string) => FACT_TYPE_LABELS[t] || t
+const formatIsoTime = (iso?: string | null) => {
+    if (!iso) return '-'
+    return new Date(iso).toLocaleString()
+}
+
+const fetchMyFacts = async () => {
+    factsLoading.value = true
+    try {
+        const response = await axios.get('/api/portal/memory/my/facts')
+        if (response.data && response.data.status === 'success') {
+            myFacts.value = response.data.data?.items || []
+        }
+    } catch (error: any) {
+        showToast(error.response?.data?.detail || '拉取自动沉淀记忆失败', 'error')
+    } finally {
+        factsLoading.value = false
+    }
+}
+
+const confirmDeleteFact = (fact: MyFact) => {
+    factIdToDelete.value = fact.id
+    factSubjectToDelete.value = fact.subject
+    showDeleteFactConfirm.value = true
+}
+
+const executeDeleteFact = async () => {
+    const id = factIdToDelete.value
+    showDeleteFactConfirm.value = false
+    if (!id) return
+    try {
+        const response = await axios.delete(`/api/portal/memory/my/facts/${id}`)
+        if (response.data && response.data.status === 'success') {
+            showToast('记忆已删除，将不再被召回', 'success')
+            await fetchMyFacts()
+        }
+    } catch (error: any) {
+        showToast(error.response?.data?.detail || '删除失败', 'error')
+    } finally {
+        factIdToDelete.value = 0
+    }
+}
+
 const formatTime = (ts?: number) => {
     if (!ts) return '-'
     return new Date(ts * 1000).toLocaleString()
@@ -355,6 +420,7 @@ const loadCurrentMemoryView = () => {
         fetchMySessions()
     } else {
         fetchMyLtm()
+        fetchMyFacts()
     }
 }
 
@@ -617,12 +683,12 @@ onActivated(() => {
                 <div class="h-8 w-8 animate-spin rounded-full border-b-2 border-primary"></div>
             </div>
 
-            <div v-else-if="Object.keys(myLtm).length === 0" class="rounded-xl border border-dashed border-gray-200 bg-gray-50/50 px-6 py-12 text-center">
+            <div v-else-if="Object.keys(myLtm).length === 0 && myFacts.length === 0" class="rounded-xl border border-dashed border-gray-200 bg-gray-50/50 px-6 py-12 text-center">
                 <p class="text-sm font-medium text-gray-600">还没有长期偏好</p>
                 <p class="mt-1 text-xs text-gray-400">对话中助手可自动沉淀，也可手动「新增偏好」。</p>
             </div>
 
-            <div v-else class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
+            <div v-if="Object.keys(myLtm).length > 0" class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
                 <div class="overflow-x-auto">
                     <table class="w-full text-left text-xs sm:text-sm">
                         <thead class="border-b border-gray-200 bg-gray-50 text-gray-500">
@@ -639,6 +705,48 @@ onActivated(() => {
                                 <td class="space-x-2 whitespace-nowrap px-4 py-3 text-right">
                                     <button type="button" class="text-xs font-medium text-primary hover:underline" @click="openLtmModal(String(key), String(val))">编辑</button>
                                     <button type="button" class="text-xs font-medium text-red-600 hover:underline" @click="confirmDeleteLtm(String(key))">删除</button>
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- 自动沉淀的结构化事实（P2-T5 用户可见可删） -->
+            <div class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
+                <div class="flex items-center justify-between border-b border-gray-100 px-4 py-3">
+                    <div>
+                        <h3 class="text-sm font-semibold text-gray-800">自动沉淀的记忆</h3>
+                        <p class="mt-0.5 text-xs text-gray-400">助手从对话中抽取的跨会话事实；删除后立即不再被召回。</p>
+                    </div>
+                    <span v-if="myFacts.length" class="text-xs text-gray-400">{{ myFacts.length }} 条</span>
+                </div>
+                <div v-if="factsLoading" class="flex justify-center py-8">
+                    <div class="h-6 w-6 animate-spin rounded-full border-b-2 border-primary"></div>
+                </div>
+                <div v-else-if="myFacts.length === 0" class="px-4 py-8 text-center">
+                    <p class="text-xs text-gray-400">暂无自动沉淀的记忆</p>
+                    <p class="mt-1 text-xs text-gray-400">功能开启且对话积累后出现。</p>
+                </div>
+                <div v-else class="overflow-x-auto">
+                    <table class="w-full text-left text-xs sm:text-sm">
+                        <thead class="border-b border-gray-200 bg-gray-50 text-gray-500">
+                            <tr>
+                                <th class="px-4 py-3 font-semibold">主体</th>
+                                <th class="px-4 py-3 font-semibold">内容</th>
+                                <th class="px-4 py-3 font-semibold">类型</th>
+                                <th class="w-20 px-4 py-3 text-right font-semibold">操作</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-gray-100">
+                            <tr v-for="fact in myFacts" :key="fact.id" class="hover:bg-gray-50/60">
+                                <td class="px-4 py-3 text-xs font-semibold text-gray-800">{{ fact.subject }}</td>
+                                <td class="px-4 py-3 whitespace-pre-wrap break-all leading-relaxed text-gray-600">{{ fact.content }}<span class="mt-0.5 block text-[10px] text-gray-400">更新于 {{ formatIsoTime(fact.updated_at) }}</span></td>
+                                <td class="px-4 py-3">
+                                    <span class="inline-flex rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-bold text-primary-dark">{{ factTypeLabel(fact.fact_type) }}</span>
+                                </td>
+                                <td class="whitespace-nowrap px-4 py-3 text-right">
+                                    <button type="button" class="text-xs font-medium text-red-600 hover:underline" @click="confirmDeleteFact(fact)">删除</button>
                                 </td>
                             </tr>
                         </tbody>
@@ -797,6 +905,17 @@ onActivated(() => {
             type="danger"
             @confirm="executeDeleteLtm"
             @cancel="showDeleteLtmConfirm = false"
+        />
+
+        <!-- 结构化事实删除确认 Modal -->
+        <ConfirmModal
+            v-if="showDeleteFactConfirm"
+            title="删除自动沉淀的记忆"
+            :message="`确定删除 '${factSubjectToDelete}' ？删除后立即不再被召回，此操作无法撤销。`"
+            confirm-text="确认删除"
+            type="danger"
+            @confirm="executeDeleteFact"
+            @cancel="showDeleteFactConfirm = false"
         />
 
         <!-- 每日摘要详情 Modal -->

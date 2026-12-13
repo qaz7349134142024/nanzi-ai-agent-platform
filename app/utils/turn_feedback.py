@@ -16,12 +16,18 @@ REASON_CODE_LABELS: dict[str, str] = {
     "too_slow": "响应太慢",
     "tool_failed": "工具失败",
     "unsafe": "内容不合适",
+    "rephrased_query": "换了问法重问",
+    "aborted": "主动中断生成",
 }
 
 ALLOWED_REASON_CODES = frozenset(REASON_CODE_LABELS)
 
-#: 反馈来源：用户显式点赞/点踩，或系统推断的隐式采纳。
-ALLOWED_FEEDBACK_SOURCES = frozenset({"explicit", "implicit"})
+#: 反馈来源：用户显式点赞/点踩、系统推断的隐式采纳，或纯系统离线信号。
+#: system 与 implicit 的区别：implicit 仍由用户的显式动作触发（如点踩后自动
+#: 归因补全），system 是没有任何用户动作、完全由离线扫描推断的信号（如同义
+#: 重问、工具失败后放弃）。二者必须可区分——反思任务只把 explicit 与
+#: implicit 当作「用户表达过」的候选，system 行只进信号统计、不进反思。
+ALLOWED_FEEDBACK_SOURCES = frozenset({"explicit", "implicit", "system"})
 
 #: 单条反馈最多保留的标签数，防止异常提交带来超长数组。
 MAX_REASON_CODES = 5

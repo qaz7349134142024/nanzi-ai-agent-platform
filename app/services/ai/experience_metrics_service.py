@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 from collections import Counter
 from datetime import datetime
@@ -72,6 +73,8 @@ async def get_experience_metrics(
                 AgentExecutionHistory.conversation_id,
                 AgentExecutionHistory.feedback,
                 AgentExecutionHistory.injected_experience_ids,
+                AgentExecutionHistory.feedback_source,
+                AgentExecutionHistory.feedback_reason_codes,
             )
             .where(*filters)
             .order_by(desc(AgentExecutionHistory.created_at))
@@ -120,8 +123,33 @@ async def get_experience_metrics(
         and is_stale(use_count=r.use_count or 0.0, updated_at=r.updated_at)
     )
     auto_rows = [r for r in exp_rows if str(r.created_by or "") == "system:auto"]
-    auto_reviewed = sum(1 for r in auto_rows if r.status in ("approved", "rejected", "archived"))
-    auto_rejected = sum(1 for r in auto_rows if r.status == "rejected")
+    auto_reviewed = sum(1 for r in auto_rows if str(r.status or "") in ("approved", "rejected", "archived"))
+    auto_rejected = sum(1 for r in auto_rows if str(r.status or "") == "rejected")
+
+    # --- 信号构成（A4）：显式/隐式推断/纯系统三档，加系统信号按原因码分解 ---
+    # 口径：explicit 含 source 为空的老数据（source 列上线前的反馈都是用户点的）；
+    # implicit = 用户动作触发的自动归因；system = 离线扫表推断的纯系统信号。
+    feedback_rows_all = [r for r in rows if r.feedback in _FEEDBACK_VALUES]
+    source_counts = Counter(
+        "explicit"
+        if not (r.feedback_source or "").strip()
+        else str(r.feedback_source).strip().lower()
+        for r in feedback_rows_all
+    )
+    system_by_code = Counter()
+    for r in feedback_rows_all:
+        if str(r.feedback_source or "").strip().lower() != "system":
+            continue
+        codes = r.feedback_reason_codes
+        if isinstance(codes, str):
+            try:
+                codes = json.loads(codes)
+            except Exception:
+                codes = []
+        if isinstance(codes, list):
+            for code in codes:
+                if isinstance(code, str) and code:
+                    system_by_code[code] += 1
 
     return {
         "window": {"start": start.isoformat(), "end": end.isoformat(), "sampled": total},
@@ -152,6 +180,15 @@ async def get_experience_metrics(
             "auto_reviewed": auto_reviewed,
             "auto_rejected": auto_rejected,
             "reject_rate": round(auto_rejected / auto_reviewed, 4) if auto_reviewed else None,
+        },
+        "signals": {
+            "coverage": (
+                round(len(feedback_rows_all) / total, 4) if total else 0.0
+            ),
+            "explicit_count": source_counts.get("explicit", 0),
+            "implicit_count": source_counts.get("implicit", 0),
+            "system_count": source_counts.get("system", 0),
+            "system_by_code": dict(system_by_code),
         },
     }
 

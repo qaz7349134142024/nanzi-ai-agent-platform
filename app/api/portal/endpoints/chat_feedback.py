@@ -77,6 +77,10 @@ async def collect_feedback(
         else:
             codes = normalize_feedback_reason_codes(request.reason_codes)
             source = normalize_feedback_source(request.source) or "explicit"
+            if source == "system":
+                # system 只能由离线扫表写入（implicit_signal_service）；
+                # 客户端伪造 system 会让反馈逃过反思候选与统计口径。
+                source = "explicit"
             if not codes and new_feedback == "down":
                 # 用户点踩但没选原因时，从执行信号推断。推断不出就留空——
                 # 硬猜一个「答案不准」会让失败模式统计比「未知」更误导。
@@ -128,6 +132,19 @@ async def collect_feedback(
             )
         except Exception as credit_err:
             logger.warning("[Feedback] experience credit failed: %s", credit_err)
+
+    # 4. 记忆信用（P2-T4）：同一套一次性清单 + 1/k 均摊；清单不存在（本轮没
+    #    注入或开关关着）时内部空转。失败不影响反馈接口。
+    if request.feedback in ["up", "down"]:
+        try:
+            from app.services.ai.user_memory_service import apply_memory_credit
+
+            await apply_memory_credit(
+                trace_id=request.trace_id,
+                positive=request.feedback == "up",
+            )
+        except Exception as memory_credit_err:
+            logger.warning("[Feedback] memory credit failed: %s", memory_credit_err)
 
     return {
         "code": 200, 

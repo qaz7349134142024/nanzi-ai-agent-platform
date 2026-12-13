@@ -44,6 +44,25 @@ def _public_agent_type(agent_config: Any) -> Optional[str]:
     return str(raw).strip() if raw is not None and str(raw).strip() else None
 
 
+def _was_user_abort(context: PipelineContext) -> bool:
+    """这轮是否为用户主动点「停止生成」，提问卡取消不算（A1 中断信号口径）。
+
+    有 run_handle 时还要求 cancel_event 确实被置位：只有显式停止
+    （/chat/cancel → registry.request_stop）会置位。浏览器刷新/关页只断流不
+    取消任务，运行会继续跑完（status=success），不算中断；handle 缺席
+    （无会话轮次、进程关闭等未经 registry 的取消）同样判否——误记可被后到
+    的显式反馈覆盖，但口径从源头保守更干净。
+    """
+    if context.execution_status != "cancelled":
+        return False
+    if context.user_question_cancelled:
+        return False
+    run_handle = getattr(context, "run_handle", None)
+    if run_handle is None or not getattr(run_handle, "cancelled", False):
+        return False
+    return True
+
+
 class FinalizeStep(BasePipelineStep):
     """Executes finalization logic after agent execution stream completes."""
 
@@ -238,8 +257,16 @@ class FinalizeStep(BasePipelineStep):
                 import app.services.ai.agent_service as agent_service_module
                 AuditManagerClass = getattr(agent_service_module, "AuditManager", AgentServiceAuditManager)
                 audit_detached = current_task_cancelling()
-                audit_persisted = await await_unless_cancelling(
-                    lambda: AuditManagerClass.log_transaction(
+
+                async def _audit_then_abort_signal() -> bool:
+                    """落库审计，成功后合并用户中断信号（A1 中断信号收尾）。
+
+                    必须串成同一条协程链：取消轮的时序陷阱——审计可能被「取消分
+                    离」到后台任务执行（await_unless_cancelling），若把信号合并
+                    单独 await 在审计之后，分离场景下它会抢在历史行写入之前跑，
+                    feedback IS NULL 判定就匹配不到行，信号丢失。
+                    """
+                    persisted = await AuditManagerClass.log_transaction(
                         trace_id,
                         agent_config,
                         context.user_query,
@@ -256,7 +283,30 @@ class FinalizeStep(BasePipelineStep):
                             if context.execution_status == "success"
                             else None
                         ),
-                    ),
+                    )
+                    if not persisted or not _was_user_abort(context):
+                        return persisted
+                    try:
+                        from datetime import datetime
+
+                        from app.services.ai.implicit_signal_service import (
+                            record_user_abort_signal,
+                        )
+
+                        await record_user_abort_signal(
+                            trace_id=trace_id, feedback_at=datetime.now()
+                        )
+                    except Exception as exc:
+                        # 信号是旁路数据：失败只告警，绝不影响审计结果与流收尾。
+                        logger.warning(
+                            "[Audit] 用户中断信号落库失败 trace_id=%s: %s",
+                            trace_id,
+                            exc,
+                        )
+                    return persisted
+
+                audit_persisted = await await_unless_cancelling(
+                    _audit_then_abort_signal,
                     name=f"audit-cancelled-turn-{trace_id}",
                 )
                 audit_completed = not audit_detached

@@ -52,6 +52,13 @@ class Experience(Base):
     tenant_scope = Column(
         String(64), nullable=False, default="default", server_default="default", comment="租户/业务域"
     )
+    # 个人经验边界（架构文档开放问题 3）：NULL = 公共经验（tenant_scope 内全员
+    # 可注入，现状不变）；非 NULL = 归属用户标识，检索时只注入给该用户本人的
+    # 会话。可空不回填——存量经验都是公共语义。写入侧暂无个人入口，反思/审核/
+    # ChatBI 镜像产出的经验一律公共；「个人经验从哪来」是后续迭代的事。
+    owner_scope = Column(
+        String(64), nullable=True, default=None, server_default=None, comment="个人经验归属用户；NULL=公共"
+    )
     created_by = Column(String(64), nullable=True, comment="用户ID 或 system:auto")
     created_at = Column(DateTime, nullable=False, server_default=func.now())
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())

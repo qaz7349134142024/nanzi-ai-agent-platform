@@ -162,6 +162,7 @@ async def search_experiences(
     scene: str,
     query: str,
     tenant_scope: str = "default",
+    owner_scope: str | None = None,
     top_k: int = 3,
     min_confidence: float = 0.6,
     candidate_limit: int = 200,
@@ -170,6 +171,11 @@ async def search_experiences(
 
     只返回 ``status='approved'`` 的条目：草稿经验必须经人工审核才可进入提示词，
     这条闸门写在这里而不是交给调用方，避免某个新入口忘了传条件。
+
+    ``owner_scope`` 是个人经验边界（架构文档开放问题 3）：传入当前用户标识时，
+    「公共经验 + 该用户的个人经验」都可注入；不传（未知用户）只注入公共经验。
+    个人经验同样要过 status/confidence/证据数闸门，边界只收窄可见集，不放宽
+    任何质量门槛。
     """
     from app.models.experience import Experience
 
@@ -195,6 +201,15 @@ async def search_experiences(
         Experience.use_count <= 0,
         Experience.updated_at >= stale_cutoff(),
     )
+    # 个人经验可见性：公共（owner_scope IS NULL）对所有人可见；个人经验只对
+    # 归属用户可见。未知用户（未传 owner_scope）只看公共集，fail-closed。
+    if owner_scope:
+        visibility = or_(
+            Experience.owner_scope.is_(None),
+            Experience.owner_scope == owner_scope,
+        )
+    else:
+        visibility = Experience.owner_scope.is_(None)
 
     result = await db.execute(
         select(Experience)
@@ -204,6 +219,7 @@ async def search_experiences(
             Experience.tenant_scope == tenant_scope,
             effective,
             fresh,
+            visibility,
         )
         .order_by(desc(Experience.confidence), desc(Experience.use_count))
         .limit(max(1, candidate_limit))
@@ -695,6 +711,7 @@ async def build_experience_injection(
     turn_decision: Any,
     user_query: str,
     tenant_scope: str = "default",
+    owner_scope: str | None = None,
     conversation_id: str = "",
 ) -> tuple[str, list[str]]:
     """检索 + 渲染，返回 (提示词片段, 注入的经验 ID 列表)。
@@ -720,6 +737,7 @@ async def build_experience_injection(
                 scene=await resolve_experience_scene_async(turn_decision, user_query=user_query),
                 query=user_query,
                 tenant_scope=tenant_scope,
+                owner_scope=owner_scope,
                 top_k=config["top_k"],
                 min_confidence=config["min_confidence"],
             )
@@ -741,12 +759,14 @@ async def build_experience_suffix(
     turn_decision: Any,
     user_query: str,
     tenant_scope: str = "default",
+    owner_scope: str | None = None,
 ) -> str:
     """只要文本的兼容入口。"""
     text, _ = await build_experience_injection(
         turn_decision=turn_decision,
         user_query=user_query,
         tenant_scope=tenant_scope,
+        owner_scope=owner_scope,
     )
     return text
 

@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+from datetime import datetime
+from typing import Any, Optional
 
 #: 包含度阈值。取 0.7 是「宁可漏判，不可误判」：误判会拿掉一条好经验的信用，
 #: 而漏判只是少一份证据。
@@ -76,3 +77,90 @@ def detect_rephrase(
         return False
 
     return overlap_ratio(prev, cur) >= threshold
+
+
+#: 隐式负信号的合法原因码（本服务落库时校验）。语义：这三个码都是「用户没有
+#: 点踩，但行为表达了不满」的自动归因，区别在来源档位：
+#: - rephrased_query / tool_failed：离线扫表推断（feedback_source='system'），
+#:   只进统计与看板，不作为「用户表达过」的证据参与反思候选；
+#: - aborted：用户点「停止生成」的直接动作（feedback_source='implicit'），
+#:   属于「用户表达过」的档位，参与反思候选。
+ALLOWED_IMPLICIT_REASON_CODES = frozenset({"rephrased_query", "tool_failed", "aborted"})
+
+#: record_implicit_negative 允许的来源档位。explicit 必须走 /chat/feedback 接口
+#: （用户点出来的），离线/运行时自动归因只收这两档。
+_ALLOWED_IMPLICIT_SOURCES = frozenset({"system", "implicit"})
+
+
+async def record_implicit_negative(
+    session: Any,
+    trace_id: str,
+    reason_code: str,
+    *,
+    source: str = "system",
+    feedback_at: datetime,
+) -> bool:
+    """把一条隐式负信号落到执行历史的反馈三列（扫表与运行时收尾共用）。
+
+    口径红线：
+    - 只写 ``feedback IS NULL`` 的行——显式反馈永远不被覆盖，后到的显式反馈
+      也总能覆盖先到的隐式信号（chat_feedback 直接 setattr 覆盖）；
+    - ``feedback_source='system'`` 与用户动作触发的 ``implicit`` 区分：纯系统
+      信号只进统计与看板，不作为「用户表达过」的证据参与反思候选；
+    - 直接写库，不走 /chat/feedback 接口——不触发经验沉淀与信用记账，对齐
+      架构文档「隐式信号只记录，不单独触发沉淀」的红线。
+
+    Args:
+        source: ``system``（离线扫表推断，默认）或 ``implicit``（用户动作触发的
+            直接归因，如点「停止生成」）。显式反馈不属于这里，必须走反馈接口。
+    返回是否真的写入（行不存在、码/来源非法或已有反馈时不写，返回 False）。
+    """
+    from sqlalchemy import update
+
+    from app.models.audit import AgentExecutionHistory
+
+    if reason_code not in ALLOWED_IMPLICIT_REASON_CODES:
+        return False
+    if source not in _ALLOWED_IMPLICIT_SOURCES:
+        return False
+    if not trace_id:
+        return False
+    try:
+        result = await session.execute(
+            update(AgentExecutionHistory)
+            .where(
+                AgentExecutionHistory.trace_id == trace_id,
+                AgentExecutionHistory.feedback.is_(None),
+            )
+            .values(
+                feedback="down",
+                feedback_reason_codes=[reason_code],
+                feedback_source=source,
+                feedback_at=feedback_at,
+            )
+        )
+        await session.commit()
+        return bool(result.rowcount)
+    except Exception:
+        await session.rollback()
+        return False
+
+
+async def record_user_abort_signal(trace_id: str, *, feedback_at: datetime) -> bool:
+    """用户点「停止生成」→ 隐式负信号（source='implicit'）。
+
+    与离线扫表的 system 信号不同：点停止是用户的直接动作，归 implicit——
+    「用户表达过」的档位，参与反思候选。自带独立 DB session：调用点在
+    finalize 的审计链里，审计刚用自己内部 session 提交完历史行，这里不能
+    依赖任何调用方事务。
+    """
+    from app.core.orm import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as session:
+        return await record_implicit_negative(
+            session,
+            trace_id,
+            "aborted",
+            source="implicit",
+            feedback_at=feedback_at,
+        )

@@ -380,6 +380,22 @@ class SessionSummaryService:
             await DailySummaryService.refresh_for_date(uid)
             await SessionSummaryService._prune_excess_summaries(uid, keep_conversation_id=cid)
 
+            # 用户记忆 2.0（P2-T2）：摘要写成功后顺链异步抽取用户持久事实。
+            # 自带开关（user_memory_extract_enabled，默认关），失败绝不影响摘要链路。
+            if changed:
+                try:
+                    from app.services.ai.user_memory_service import (
+                        extract_and_store_user_facts,
+                    )
+
+                    await extract_and_store_user_facts(
+                        uid,
+                        meta,
+                        source_conversation_id=cid,
+                    )
+                except Exception as exc:
+                    logger.warning("[SessionSummary] user memory extraction failed: %s", exc)
+
             # Record the synced seq cursor so the next merge consumes only the
             # newest delta. `synced_len` is kept as a legacy field for older
             # reads, but the seq cursor is authoritative.

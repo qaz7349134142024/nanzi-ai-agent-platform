@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>经验效果 · 信号构成扩展原型</title>
+<style>
+  :root { --border: #e5e7eb; --muted: #6b7280; }
+  body { font-family: system-ui, "Microsoft YaHei", sans-serif; background: #f3f4f6; margin: 0; padding: 24px; }
+  h1 { font-size: 18px; color: #111827; }
+  .note { color: var(--muted); font-size: 13px; margin-bottom: 20px; line-height: 1.7; }
+  .wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; max-width: 1080px; }
+  .card { background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+  .card h2 { font-size: 14px; margin: 0 0 4px; color: #111827; }
+  .card .sub { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+  .grid3 { display: grid; grid-template-columns: repeat(3,1fr); gap: 12px; text-align: center; }
+  .grid3 .num { font-size: 20px; font-weight: 600; color: #111827; font-variant-numeric: tabular-nums; }
+  .grid3 .lbl { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; margin: 12px 0 6px; background: #eef2f7; }
+  .bar span { height: 100%; }
+  .seg-explicit { background: #059669; }
+  .seg-implicit { background: #d97706; }
+  .seg-system  { background: #6366f1; }
+  .legend { display: flex; gap: 14px; font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  .rows { margin-top: 14px; border-top: 1px dashed var(--border); padding-top: 10px; }
+  .row { display: flex; justify-content: space-between; font-size: 12px; color: #374151; padding: 3px 0; }
+  .row b { font-variant-numeric: tabular-nums; }
+  .tag { font-size: 11px; background: #f3f4f6; border-radius: 4px; padding: 1px 6px; color: var(--muted); }
+</style>
+</head>
+<body>
+<h1>经验效果卡片 · 信号构成扩展（A4）</h1>
+<p class="note">
+  在现有「经验效果」卡片内扩展<b>信号构成</b>段：反馈覆盖率 + 显式/隐式推断/纯系统三档构成。
+  系统信号按原因码分解（换了问法重问 / 工具失败后放弃）。数据来自
+  <code>/api/portal/dashboard/experience-metrics</code> 新增的 <code>signals</code> 段（后端已就绪）。
+  左右两个方案任选其一（或都不满意再提）。
+</p>
+<div class="wrap">
+  <div class="card">
+    <h2>方案 A · 比例条 + 明细行</h2>
+    <div class="sub">紧凑：一眼看构成比例，系统信号明细收在下方</div>
+    <div class="bar">
+      <span class="seg-explicit" style="width:62%"></span>
+      <span class="seg-implicit" style="width:28%"></span>
+      <span class="seg-system" style="width:10%"></span>
+    </div>
+    <div class="legend">
+      <span><i class="dot seg-explicit"></i>显式 62%</span>
+      <span><i class="dot seg-implicit"></i>隐式推断 28%</span>
+      <span><i class="dot seg-system"></i>系统信号 10%</span>
+    </div>
+    <div class="rows">
+      <div class="row"><span>反馈覆盖率</span><b>31.4%</b></div>
+      <div class="row"><span>换了问法重问</span><b>14</b></div>
+      <div class="row"><span>工具失败后放弃</span><b>6</b></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>方案 B · 四格数字（与注入率三格同风格）</h2>
+    <div class="sub">与卡片上半部三格大数字视觉一致</div>
+    <div class="grid3" style="grid-template-columns: repeat(4,1fr);">
+      <div>
+        <div class="num">31.4%</div>
+        <div class="lbl">反馈覆盖率 / 共 1280 轮</div>
+      </div>
+      <div>
+        <div class="num" style="color:#059669">62%</div>
+        <div class="lbl">显式占比</div>
+      </div>
+      <div>
+        <div class="num" style="color:#d97706">28%</div>
+        <div class="lbl">隐式推断占比</div>
+      </div>
+      <div>
+        <div class="num" style="color:#6366f1">10%</div>
+        <div class="lbl">系统信号占比</div>
+      </div>
+    </div>
+    <div class="rows">
+      <div class="row"><span>换了问法重问 / 工具失败后放弃</span><b>14 / 6</b></div>
+    </div>
+    <div class="rows" style="border-top:none;padding-top:0;">
+      <div class="row"><span class="tag">位置建议：合并进健康度四格之后的下一行</span><span class="tag">改动最小</span></div>
+    </div>
+</div>
+</div>
+</body>
+</html>

@@ -174,6 +174,20 @@ async def propose_skill_draft(
             "source_count": len(sources),
         }
 
+    # 成本预算（P4-T4）：管理员触发的提案同样计数——便宜但不是免费，
+    # 统一口径才能算出「离线任务今天花了多少次调用」。
+    from app.services.ai.evolution_budget_service import check_llm_budget, record_llm_spend
+
+    budget = await check_llm_budget()
+    if not budget.get("allowed"):
+        logger.info("[SkillDraft] LLM budget exhausted (%s)", budget.get("reason"))
+        return {
+            "ready": False,
+            "reason": "budget_exhausted",
+            "draft": None,
+            "source_count": len(sources),
+        }
+
     try:
         from app.core.llm.client import get_llm_async
         from app.services.ai.runtime.agentscope.chat import chat_client_from_handle
@@ -190,6 +204,7 @@ async def propose_skill_draft(
         raw = await chat_client.generate_text(
             build_skill_draft_messages(sources, scene=scene, intent=intent)
         )
+        await record_llm_spend()
     except Exception as exc:
         logger.warning("[SkillDraft] llm call failed: %s", exc)
         return {

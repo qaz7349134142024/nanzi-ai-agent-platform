@@ -444,6 +444,66 @@
                 </div>
               </div>
             </div>
+
+            <!-- 信号构成（A4 方案 A）：三档比例条 + 覆盖率/系统信号明细 -->
+            <div v-if="expSignals && expSignals.total > 0" class="mt-4">
+              <div class="flex h-3 overflow-hidden rounded-md bg-gray-100 dark:bg-slate-700">
+                <span
+                  class="bg-emerald-600"
+                  :style="{ width: pct(expSignals.explicit_count / expSignals.total) }"
+                ></span>
+                <span
+                  class="bg-amber-600"
+                  :style="{ width: pct(expSignals.implicit_count / expSignals.total) }"
+                ></span>
+                <span
+                  class="bg-indigo-500"
+                  :style="{ width: pct(expSignals.system_count / expSignals.total) }"
+                ></span>
+              </div>
+              <div class="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-gray-500 dark:text-slate-400">
+                <span><span class="mr-1 inline-block h-2 w-2 rounded-full bg-emerald-600"></span>显式 {{ pct(expSignals.explicit_count / expSignals.total) }}</span>
+                <span><span class="mr-1 inline-block h-2 w-2 rounded-full bg-amber-600"></span>隐式推断 {{ pct(expSignals.implicit_count / expSignals.total) }}</span>
+                <span><span class="mr-1 inline-block h-2 w-2 rounded-full bg-indigo-500"></span>系统信号 {{ pct(expSignals.system_count / expSignals.total) }}</span>
+              </div>
+              <div class="mt-2 border-t border-dashed border-gray-200 pt-2 text-xs dark:border-slate-600">
+                <div class="flex justify-between py-0.5 text-gray-600 dark:text-slate-300">
+                  <span>反馈覆盖率</span>
+                  <span class="font-semibold tabular-nums">{{ pct(expSignals.coverage) }}</span>
+                </div>
+                <div class="flex justify-between py-0.5 text-gray-600 dark:text-slate-300">
+                  <span>换了问法重问</span>
+                  <span class="font-semibold tabular-nums">{{ expSignals.system_by_code["rephrased_query"] ?? 0 }}</span>
+                </div>
+                <div class="flex justify-between py-0.5 text-gray-600 dark:text-slate-300">
+                  <span>工具失败后放弃</span>
+                  <span class="font-semibold tabular-nums">{{ expSignals.system_by_code["tool_failed"] ?? 0 }}</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 心跳复盘（P3-T2）：周度聚合报告，无报告时不渲染 -->
+            <div v-if="heartbeatReport" class="mt-4 border-t border-gray-100 pt-3 dark:border-slate-700">
+              <div class="flex items-center justify-between">
+                <h4 class="text-xs font-bold uppercase tracking-wider text-gray-400 dark:text-slate-500">心跳复盘（近 7 天）</h4>
+                <span class="text-[10px] text-gray-400 dark:text-slate-500">{{ heartbeatReport.window.start.slice(0, 10) }} ~ {{ heartbeatReport.window.end.slice(0, 10) }}</span>
+              </div>
+              <pre class="mt-2 whitespace-pre-wrap font-sans text-xs leading-relaxed text-gray-600 dark:text-slate-300">{{ heartbeatReport.summary }}</pre>
+              <div class="mt-2 grid grid-cols-3 gap-2">
+                <div class="rounded-lg bg-gray-50 p-2 dark:bg-slate-800/60">
+                  <div class="text-sm font-semibold tabular-nums text-gray-800 dark:text-slate-100">{{ heartbeatReport.current.up_rate === null ? "—" : pct(heartbeatReport.current.up_rate) }}</div>
+                  <div class="text-[10px] text-gray-400 dark:text-slate-500">带反馈轮次正反馈率</div>
+                </div>
+                <div class="rounded-lg bg-gray-50 p-2 dark:bg-slate-800/60">
+                  <div class="text-sm font-semibold tabular-nums text-gray-800 dark:text-slate-100">{{ heartbeatReport.current.feedback_total }}</div>
+                  <div class="text-[10px] text-gray-400 dark:text-slate-500">带反馈轮次</div>
+                </div>
+                <div class="rounded-lg bg-gray-50 p-2 dark:bg-slate-800/60">
+                  <div class="text-sm font-semibold tabular-nums text-gray-800 dark:text-slate-100">{{ heartbeatReport.delta.up_rate_delta === null ? "—" : (heartbeatReport.delta.up_rate_delta >= 0 ? "+" : "") + (Math.round(Math.abs(heartbeatReport.delta.up_rate_delta) * 1000) / 10) + "pp" }}</div>
+                  <div class="text-[10px] text-gray-400 dark:text-slate-500">正反馈率环比</div>
+                </div>
+              </div>
+            </div>
           </template>
         </div>
       </div>
@@ -1037,6 +1097,14 @@ interface ExperienceMetrics {
     auto_rejected: number;
     reject_rate: number | null;
   };
+  // 信号构成（A4）：老后端无此段，可选——缺失时整段不渲染，向后兼容。
+  signals?: {
+    coverage: number;
+    explicit_count: number;
+    implicit_count: number;
+    system_count: number;
+    system_by_code: Record<string, number>;
+  };
 }
 
 const expMetrics = ref<ExperienceMetrics | null>(null);
@@ -1054,6 +1122,14 @@ const expVerdict = computed(() => {
 const pct = (v: number | null | undefined) =>
   v === null || v === undefined ? "—" : `${Math.round(v * 1000) / 10}%`;
 
+/** 信号构成（A4 方案 A）：三档合计与占比，老后端无 signals 段时返回 null。 */
+const expSignals = computed(() => {
+  const s = expMetrics.value?.signals;
+  if (!s) return null;
+  const total = s.explicit_count + s.implicit_count + s.system_count;
+  return { ...s, total };
+});
+
 const fetchExperienceMetrics = async () => {
   const seq = dataSeq;
   try {
@@ -1067,6 +1143,33 @@ const fetchExperienceMetrics = async () => {
     if (seq !== dataSeq) return;
     console.error("Failed to fetch experience metrics:", error);
     reportSectionError("经验效果");
+  }
+};
+
+/** 心跳复盘（P3-T2）：最新周度报告；无报告时整段不渲染。失败只打日志
+ * （可选装饰段，不该把看板标红）。 */
+interface HeartbeatReport {
+  generated_at: string;
+  interval_days: number;
+  window: { start: string; end: string };
+  current: { feedback_total: number; up_rate: number | null };
+  delta: { up_rate_delta: number | null; feedback_total_delta: number };
+  failure_codes: Array<{ code: string; label: string; count: number }>;
+  summary: string;
+}
+const heartbeatReport = ref<HeartbeatReport | null>(null);
+
+const fetchHeartbeatReport = async () => {
+  const seq = dataSeq;
+  try {
+    const response = await axios.get(
+      `${API_BASE}/api/portal/dashboard/heartbeat-report`
+    );
+    if (seq !== dataSeq) return;
+    heartbeatReport.value = response.data?.data ?? null;
+  } catch (error) {
+    if (seq !== dataSeq) return;
+    console.error("Failed to fetch heartbeat report:", error);
   }
 };
 
@@ -1222,6 +1325,7 @@ const refreshData = async () => {
       fetchOnlineUsers(),
       fetchChatFeedbackStats(),
       fetchExperienceMetrics(),
+      fetchHeartbeatReport(),
     ]);
   } finally {
     loading.value = false;

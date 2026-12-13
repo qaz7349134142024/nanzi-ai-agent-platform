@@ -1975,9 +1975,10 @@ class AgentService:
         early_turn_kind: str,
         execution_options: Optional[dict[str, Any]],
         user_query: str,
-    ) -> tuple[Optional[str], Optional[dict], Optional[str], Optional[str]]:
+    ) -> tuple[Optional[str], Optional[dict], Optional[str], Optional[str], list[int]]:
         """加载记忆与 LTM 预加载。
-        返回: (ltm_profile, ltm_loaded_data, memory_recall_hint, preloaded_memories_text)
+        返回: (ltm_profile, ltm_loaded_data, memory_recall_hint, preloaded_memories_text,
+               injected_memory_ids)
         """
         ltm_profile: Optional[str] = None
         ltm_loaded_data: Optional[dict] = None
@@ -1987,6 +1988,9 @@ class AgentService:
 
         memory_recall_hint: Optional[str] = None
         preloaded_memories_text: Optional[str] = None
+        # P2-T4 归因链：本轮命中的结构化记忆 id，由 _fetch_memory 记入 Redis
+        # 一次性清单，反馈接口消费时 1/k 均摊记账。
+        injected_memory_ids: list[int] = []
 
         if should_inject_memory_recall_hint(early_turn_kind):
             try:
@@ -2002,7 +2006,7 @@ class AgentService:
         # 查询），原先串行执行等于在首 token 之前付两次 RTT。两者互不依赖，并发即可；
         # 各自保留原有的异常降级，任一段失败只影响自己那一份上下文。
         async def _load_ltm_profile() -> None:
-            nonlocal ltm_profile, ltm_loaded_data
+            nonlocal ltm_profile, ltm_loaded_data, injected_memory_ids
             if ignore_ltm or not should_inject_ltm(early_turn_kind) or not user_info:
                 return
             u_id = user_info.get("user_id", user_info.get("id"))
@@ -2024,6 +2028,31 @@ class AgentService:
                     ltm_profile = AgentServicePrompts.ltm_memory_profile(ltm_formatted)
                     ltm_loaded_data = ltm_data
                     logger.info(f"[LTM] Successfully loaded memory profile for user {u_id}")
+
+                # 用户记忆 2.0（P2-T1 双读过渡）：结构化事实与旧 HASH 合并注入。
+                # 自带开关（user_memory_inject_enabled，默认关）与 0.25s 超时：
+                # 关闭时零 DB 往返，开启时超时/异常宁可丢本轮画像也不卡首 token。
+                try:
+                    from app.services.ai.user_memory_service import (
+                        build_structured_memory_profile,
+                    )
+
+                    structured_block, structured_ids = await asyncio.wait_for(
+                        build_structured_memory_profile(str(u_id)),
+                        timeout=0.25,
+                    )
+                    if structured_block:
+                        ltm_profile = (
+                            f"{ltm_profile}\n{structured_block}"
+                            if ltm_profile
+                            else structured_block
+                        )
+                    if structured_ids:
+                        injected_memory_ids = list(structured_ids)
+                except Exception as structured_err:
+                    logger.warning(
+                        f"[LTM] Structured memory profile unavailable for user {u_id}: {structured_err}"
+                    )
             except Exception as ltm_err:
                 logger.warning(f"[LTM] Failed to inject long-term memory for user {u_id}: {ltm_err}")
 
@@ -2085,7 +2114,13 @@ class AgentService:
 
         await asyncio.gather(_load_ltm_profile(), _load_active_memory_preload())
 
-        return ltm_profile, ltm_loaded_data, memory_recall_hint, preloaded_memories_text
+        return (
+            ltm_profile,
+            ltm_loaded_data,
+            memory_recall_hint,
+            preloaded_memories_text,
+            injected_memory_ids,
+        )
 
     async def _dispatch_executor(
         self,
@@ -2328,12 +2363,30 @@ class AgentService:
         async def _fetch_memory():
             try:
                 with _measure("memory_load"):
-                    return await self._load_memory_context(
-                        user_info=user_info,
-                        early_turn_kind=early_turn_kind,
-                        execution_options=execution_options,
-                        user_query=user_query,
+                    ltm_profile, ltm_loaded, recall_hint, preloaded, memory_ids = (
+                        await self._load_memory_context(
+                            user_info=user_info,
+                            early_turn_kind=early_turn_kind,
+                            execution_options=execution_options,
+                            user_query=user_query,
+                        )
                     )
+                    # P2-T4 归因：本轮命中的记忆 id 记入 Redis 一次性清单，
+                    # 反馈接口按 1/k 均摊消费。闭包里有本轮 trace_id，只有
+                    # 这里能把两者接到一起。
+                    if memory_ids:
+                        try:
+                            from app.services.ai.user_memory_service import (
+                                remember_injected_memory_ids,
+                            )
+
+                            await remember_injected_memory_ids(trace_id, memory_ids)
+                        except Exception as remember_err:
+                            logger.warning(
+                                "[LTM] remember injected memory ids failed: %s",
+                                remember_err,
+                            )
+                    return ltm_profile, ltm_loaded, recall_hint, preloaded
             except Exception as err:
                 logger.warning(f"Error in concurrent _load_memory_context: {err}")
                 return None, None, None, None

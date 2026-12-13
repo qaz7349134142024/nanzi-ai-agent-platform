@@ -983,3 +983,51 @@ async def consolidate_my_memories(
 
 
 
+
+
+# --------------------------------------------------------------------------- #
+# 结构化用户记忆（P2-T5 用户可见可删）
+# --------------------------------------------------------------------------- #
+
+@router.get("/my/facts")
+async def list_my_facts(
+    current_user: Dict = Depends(require_api_key),
+):
+    """当前用户被自动沉淀的结构化记忆事实列表（不含已归档）。"""
+    from app.core.orm import AsyncSessionLocal
+    from app.services.ai.user_memory_service import list_active_memories
+
+    uid = str(_current_uid(current_user))
+    async with AsyncSessionLocal() as db:
+        rows = await list_active_memories(db, user_id=uid, limit=200)
+    items = [
+        {
+            "id": row.id,
+            "subject": row.subject,
+            "content": row.content,
+            "fact_type": row.fact_type,
+            "confidence": round(float(row.confidence or 0.0), 3),
+            "source": row.source,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            "last_used_at": row.last_used_at.isoformat() if row.last_used_at else None,
+        }
+        for row in rows
+    ]
+    return {"status": "success", "data": {"items": items, "total": len(items)}}
+
+
+@router.delete("/my/facts/{memory_id}")
+async def delete_my_fact(
+    memory_id: int,
+    current_user: Dict = Depends(require_api_key),
+):
+    """删除本人的一条结构化记忆（删除后立即不再被召回）。"""
+    from app.core.orm import AsyncSessionLocal
+    from app.services.ai.user_memory_service import delete_user_memory
+
+    uid = str(_current_uid(current_user))
+    async with AsyncSessionLocal() as db:
+        deleted = await delete_user_memory(db, user_id=uid, memory_id=memory_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="记忆不存在或已删除")
+    return {"status": "success", "message": "记忆已删除，将不再被召回"}

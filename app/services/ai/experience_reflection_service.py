@@ -265,12 +265,24 @@ async def reflect_and_store(
     if not trace or not str(trace.get("query") or "").strip():
         return {"stored": False, "reason": "empty_trace", "experience_id": None}
 
+    # 成本预算（P4-T4）：调用前查门禁，成功后记账。超限跳过是正常路径而非
+    # 错误——本轮少沉淀一条经验，预算恢复后自然继续。
+    from app.services.ai.evolution_budget_service import check_llm_budget, record_llm_spend
+
+    budget = await check_llm_budget()
+    if not budget.get("allowed"):
+        logger.info(
+            "[Reflection] LLM budget exhausted (%s), skip reflection", budget.get("reason")
+        )
+        return {"stored": False, "reason": "budget_exhausted", "experience_id": None}
+
     try:
         llm = await get_llm_async(streaming=False, temperature=0.2)
         if not llm:
             return {"stored": False, "reason": "llm_unavailable", "experience_id": None}
         chat_client = chat_client_from_handle(llm)
         raw = await chat_client.generate_text(build_reflection_messages(trace))
+        await record_llm_spend()
     except Exception as exc:
         logger.warning("[Reflection] llm call failed: %s", exc)
         return {"stored": False, "reason": f"llm_error: {exc}", "experience_id": None}

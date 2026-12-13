@@ -1,0 +1,26 @@
+-- V241: ai_user_memory (P2-T1 user memory table)
+CREATE TABLE IF NOT EXISTS `ai_user_memory` (
+  `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  `user_id` VARCHAR(64) NOT NULL COMMENT 'user id',
+  `tenant_scope` VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT 'tenant scope',
+  `subject` VARCHAR(128) NOT NULL COMMENT 'memory subject (conflict key)',
+  `content` TEXT NOT NULL COMMENT 'fact content',
+  `fact_type` VARCHAR(24) NOT NULL DEFAULT 'preference' COMMENT 'preference/constraint/environment/profile',
+  `source` VARCHAR(16) NOT NULL DEFAULT 'extracted' COMMENT 'manual/extracted',
+  `source_conversation_id` VARCHAR(64) NULL COMMENT 'source conversation id',
+  `source_trace_id` VARCHAR(64) NULL COMMENT 'source trace id',
+  `status` VARCHAR(16) NOT NULL DEFAULT 'active' COMMENT 'active/archived',
+  `use_count` FLOAT NOT NULL DEFAULT 0 COMMENT 'inject count',
+  `up_count` FLOAT NOT NULL DEFAULT 0 COMMENT 'positive feedback count',
+  `down_count` FLOAT NOT NULL DEFAULT 0 COMMENT 'negative feedback count',
+  `last_used_at` DATETIME NULL COMMENT 'last inject time',
+  `expires_at` DATETIME NULL COMMENT 'TTL; NULL = never expires',
+  `created_by` VARCHAR(64) NULL COMMENT 'creator: user id or system:extract',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_memory_user_subject` (`user_id`, `subject`),
+  KEY `idx_memory_user_active` (`user_id`, `status`, `confidence`),
+  KEY `idx_memory_expires` (`expires_at`),
+  KEY `idx_memory_tenant` (`tenant_scope`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='user long-term memory facts';
