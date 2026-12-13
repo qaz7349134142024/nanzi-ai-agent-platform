@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 from typing import Any, Optional
 
 #: 允许的状态转移。审核只能在白名单的边上走。
@@ -157,6 +159,15 @@ async def review_experience(
     if target_status == "approved":
         # 人工背书，必须把置信度抬过检索门槛，否则「通过」不产生任何效果。
         row.confidence = resolve_approved_confidence(getattr(row, "confidence", 0.0))
+        # 背书还要落在 reviewed_at/reviewed_by 上：检索的「豁免证据数」分支只认这两列。
+        # 漏写它，审核通过但证据不足的经验（反思刚产出的就是这样）会被检索条件永远
+        # 挡在外面，等于审了也白审——这是端到端实测发现的真实缺陷。
+        row.reviewed_at = datetime.now()
+        row.reviewed_by = reviewer
+    if target_status == "draft":
+        # 重新打开为草稿：背书随之撤销，与「数据否定人工判断时撤销背书」同一语义。
+        row.reviewed_at = None
+        row.reviewed_by = None
     if target_status == "rejected" and reason:
         row.outcome = f"{row.outcome or ''}\n[rejected by {reviewer}] {reason}".strip()
 
