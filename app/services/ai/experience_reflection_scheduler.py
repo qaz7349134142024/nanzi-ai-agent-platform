@@ -1,4 +1,9 @@
-"""经验反思的自动触发：每日扫描「有反馈的成功回合」，提炼为经验草稿。
+"""经验反思的自动触发：每日扫描值得提炼的成功回合，写成经验草稿。
+
+候选有两个来源，显式反馈优先、隐式信号补足：
+1. 显式反馈：有点赞/点踩的成功回合——判据最强；
+2. 隐式信号：无反馈但成功且确实调用过工具的回合——用户大多数时候不点反馈，
+   如果只看显式反馈，工具轮里最有沉淀价值的那批会永远进不了经验库。
 
 为什么不是每轮结束就反思：反思要调 LLM，放在对话路径上会直接拉高首 token 延迟，
 而且大多数回合没有值得提炼的做法。批量错峰到凌晨，成本可控且不与用户抢资源。
@@ -22,9 +27,15 @@ _REFLECTED_KEY = "nanzi:exp:reflected:{trace_id}"
 #: 单次扫描最多处理的回合数。每条都要一次 LLM 调用，必须有硬上限。
 DEFAULT_SWEEP_LIMIT = 5
 
+#: 隐式候选（无反馈的成功工具轮）的每日上限，独立于显式反馈候选。
+#: 无反馈轮判据弱（不知道用户满不满意），量必须比显式候选更克制；
+#: 与显式上限合计 8 条/天，即反思任务每天最多 8 次 LLM 调用。
+IMPLICIT_SWEEP_LIMIT = 3
+
 #: 扫描窗口与候选上限：先粗筛 200 条，再按 limit 精挑。
 _SCAN_HOURS = 24
 _SCAN_ROWS = 200
+_IMPLICIT_SCAN_ROWS = 200
 
 
 def _reflected_key(trace_id: str) -> str:
@@ -53,6 +64,44 @@ def select_candidates(
         status = str(row[1] or "") if len(row) > 1 else ""
         feedback = row[2] if len(row) > 2 else None
         if not trace_id or not feedback:
+            continue
+        if status.lower() != "success":
+            continue
+        if trace_id in seen:
+            continue
+        seen.add(trace_id)
+        picked.append(trace_id)
+        if len(picked) >= limit_effective:
+            break
+    return picked
+
+
+def select_implicit_candidates(
+    rows: Iterable[Any],
+    *,
+    limit: int = IMPLICIT_SWEEP_LIMIT,
+) -> list[str]:
+    """从查询结果里挑出「无反馈的成功回合」作为隐式候选。
+
+    判据对应 `should_reflect` 的「无反馈但有工具调用」分支：这类轮次缺少用户
+    满意度判据，所以量必须比显式候选更克制（独立上限），且在主流程里还要过
+    重问检测——重问说明用户实际没被解决，不能拿来提炼。
+    """
+    picked: list[str] = []
+    seen: set[str] = set()
+    limit_effective = max(0, int(limit or 0))
+    if limit_effective == 0:
+        return picked
+
+    for row in rows:
+        # 缺反馈列的畸形行保守跳过：无法确认「确实无反馈」，宁可漏掉一条经验，
+        # 也不把状态不明的回合拿去提炼（与 select_candidates 的防御口径一致）。
+        if len(row) < 3:
+            continue
+        trace_id = str(row[0] or "") if len(row) > 0 else ""
+        status = str(row[1] or "") if len(row) > 1 else ""
+        feedback = row[2] if len(row) > 2 else None
+        if not trace_id or feedback:
             continue
         if status.lower() != "success":
             continue
@@ -127,17 +176,31 @@ async def _is_rephrased_later(session: Any, row: Any) -> bool:
 async def run_reflection_sweep(
     *,
     limit: int = DEFAULT_SWEEP_LIMIT,
+    implicit_limit: int = IMPLICIT_SWEEP_LIMIT,
     hours: int = _SCAN_HOURS,
 ) -> dict[str, Any]:
     """扫描并提炼。返回统计，供调度日志与手动接口使用。"""
     from sqlalchemy import desc, select
 
     from app.core.orm import AsyncSessionLocal
-    from app.models.audit import AgentExecutionHistory
+    from app.models.audit import AgentExecutionHistory, AgentExecutionTrace
     from app.services.ai.experience_reflection_service import reflect_trace
     from app.services.ai.experience_service import calibrate_scene_offline
 
     since = datetime.now() - timedelta(hours=max(1, int(hours or _SCAN_HOURS)))
+
+    # 隐式候选的「确实调用过工具」在 SQL 里用 EXISTS 预过滤：纯闲聊轮没有做法
+    # 可提炼，送进 reflect_trace 只会白占隐式名额，还会被标记 reflected，
+    # 30 天内即使后来有了反馈也不再参与反思。
+    tool_call_exists = (
+        select(AgentExecutionTrace.id)
+        .where(
+            AgentExecutionTrace.trace_id == AgentExecutionHistory.trace_id,
+            AgentExecutionTrace.tool_name.isnot(None),
+        )
+        .exists()
+    )
+
     async with AsyncSessionLocal() as session:
         rows = (
             await session.execute(
@@ -158,8 +221,41 @@ async def run_reflection_sweep(
             )
         ).all()
 
-        candidates = select_candidates(rows, limit=limit)
-        row_map = {str(row[0]): row for row in rows if row and row[0]}
+        implicit_rows = (
+            await session.execute(
+                select(
+                    AgentExecutionHistory.trace_id,
+                    AgentExecutionHistory.status,
+                    AgentExecutionHistory.feedback,
+                    AgentExecutionHistory.conversation_id,
+                    AgentExecutionHistory.created_at,
+                    AgentExecutionHistory.query,
+                )
+                .where(
+                    AgentExecutionHistory.created_at >= since,
+                    AgentExecutionHistory.feedback.is_(None),
+                    AgentExecutionHistory.status == "success",
+                    tool_call_exists,
+                )
+                .order_by(desc(AgentExecutionHistory.created_at))
+                .limit(_IMPLICIT_SCAN_ROWS)
+            )
+        ).all()
+
+        explicit_candidates = select_candidates(rows, limit=limit)
+        # 隐式候选独立于显式上限；与显式候选重复的 trace 以显式口径处理一次。
+        seen_explicit = set(explicit_candidates)
+        implicit_candidates = [
+            trace_id
+            for trace_id in select_implicit_candidates(implicit_rows, limit=implicit_limit)
+            if trace_id not in seen_explicit
+        ]
+        candidates = explicit_candidates + implicit_candidates
+        row_map = {
+            str(row[0]): row
+            for row in [*rows, *implicit_rows]
+            if row and row[0]
+        }
 
         # 重问检查在同一个 session 内完成，避免为每个候选重开连接。
         rephrased: set[str] = set()
@@ -206,16 +302,20 @@ async def run_reflection_sweep(
             stored += 1
 
     logger.info(
-        "[ReflectionSweep] scanned=%d candidates=%d processed=%d stored=%d skipped=%d",
+        "[ReflectionSweep] scanned=%d explicit=%d implicit=%d candidates=%d "
+        "processed=%d stored=%d skipped=%d",
+        len(rows) + len(implicit_rows),
         len(rows),
+        len(implicit_rows),
         len(candidates),
         processed,
         stored,
         skipped,
     )
     return {
-        "scanned": len(rows),
+        "scanned": len(rows) + len(implicit_rows),
         "candidates": len(candidates),
+        "implicit_candidates": len(implicit_candidates),
         "processed": processed,
         "stored": stored,
         "skipped": skipped,
