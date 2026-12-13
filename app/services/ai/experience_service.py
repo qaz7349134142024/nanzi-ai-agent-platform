@@ -59,9 +59,22 @@ def compute_fingerprint(scene: str, query_pattern: str) -> str:
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
+_PLACEHOLDER = re.compile(r"<[^<>]{0,20}>")
+
+
+def strip_placeholders(text: str) -> str:
+    """去掉 ``<年份>``、``<地区>`` 这类占位符。
+
+    反思产出的模式常把具体值抽象成占位符（泛化性更好），但检索靠词面重合：
+    ``<年份><地区>非税收入总额`` 与真实问句「2022年株洲市非税收入总额」几乎不
+    重合，提炼出的经验会永远检索不到——泛化反而成了不可见。
+    """
+    return _PLACEHOLDER.sub("", str(text or ""))
+
+
 def extract_terms(text: str) -> set[str]:
-    """把文本切成用于重合度比较的词集合。"""
-    normalized = str(text or "").lower()
+    """把文本切成用于重合度比较的词集合。占位符先剥掉。"""
+    normalized = strip_placeholders(text).lower()
     terms: set[str] = set()
     for chunk in _TERM_SPLIT.split(normalized):
         if not chunk:

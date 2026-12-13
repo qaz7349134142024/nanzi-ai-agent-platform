@@ -170,3 +170,16 @@ def test_real_audit_questions_from_live_fiscal_db():
     assert resolve_experience_scene(general, user_query="土地出让金是哪个单位收的") == "data"
     assert resolve_experience_scene(general, user_query="非税收入里土地出让金占比") == "data"
     assert resolve_experience_scene(general, user_query="交警罚款数据有什么问题") == "issue"
+
+
+def test_placeholders_are_stripped_before_matching():
+    """反思产出的模式常把具体值抽象成占位符，检索必须先剥掉它们。
+
+    实测：`<年份><地区>非税收入总额` 与真实问句几乎无词面重合，提炼出的经验
+    永远检索不到——泛化反而成了不可见。
+    """
+    from app.services.ai.experience_service import score_experience, strip_placeholders
+
+    assert strip_placeholders("<年份><地区>非税收入总额") == "非税收入总额"
+    query = "2022年株洲市非税收入总额是多少"
+    assert score_experience(query, query_pattern="<年份><地区>非税收入总额", confidence=0.75) > 0.15

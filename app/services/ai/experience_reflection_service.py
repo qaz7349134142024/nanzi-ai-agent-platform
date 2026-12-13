@@ -34,8 +34,10 @@ REFLECTION_SYSTEM_PROMPT = """你是对话系统的经验提炼器。给定一�
 - 简单问答、闲聊、没有方法的轮次，返回 {"valuable": false}；
 - scene 只能是以下之一：assistant（通用）/ knowledge（文档检索）/ data（数据查证）/
   law（法规条款查询）/ report（报告与材料撰写）/ issue（疑点与风险识别）；
-- query_pattern 要去掉具体时间、人名、数字（例如「上月销售额」写成「<时间>销售额」），
-  这样同类问题才能匹配到同一条经验。
+- query_pattern 保留**业务核心词**，去掉具体时间、地区、人名、数值，写成
+  「非税收入总额统计」这样能与真实问句直接比对的形式。**不要用 <年份><地区> 这类
+  占位符**：检索靠词面重合，占位符会让提炼出的经验永远匹配不上（实测四条问句全部
+  未命中），泛化反而成了不可见。
 
 输出严格 JSON，不要 markdown 代码块，二选一：
 {"valuable": true, "scene": "assistant|knowledge|data", "intent": "简短意图归类", "query_pattern": "归一化问题模式", "decision": {"steps": "1-3 句可执行做法"}, "outcome": "本轮结果一句话"}
