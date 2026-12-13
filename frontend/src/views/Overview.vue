@@ -373,6 +373,81 @@
         </div>
       </div>
 
+      <!-- 经验效果（P4-T1）：注入是否真的让回答变好，靠对照组对比回答 -->
+      <div class="ov-card">
+        <div class="ov-card-head">
+          <div class="flex min-w-0 items-center gap-2">
+            <h3 class="ov-card-title">经验效果</h3>
+            <span class="ov-scope-badge">{{ rangeName }} · 自学习闭环</span>
+          </div>
+          <span :class="['shrink-0 whitespace-nowrap text-xs font-semibold', expVerdict.cls]">
+            {{ expVerdict.text }}
+          </span>
+        </div>
+        <div class="ov-card-body pt-3">
+          <div v-if="!expMetrics" class="text-xs text-gray-400 dark:text-slate-500">
+            暂无数据
+          </div>
+          <template v-else>
+            <div class="grid grid-cols-3 gap-3 text-center">
+              <div>
+                <div class="text-lg font-semibold tabular-nums text-gray-900 dark:text-slate-100">
+                  {{ pct(expMetrics.injection.injection_rate) }}
+                </div>
+                <div class="mt-0.5 text-[11px] text-gray-500 dark:text-slate-400">
+                  注入率 / 共 {{ expMetrics.injection.total_turns }} 轮
+                </div>
+              </div>
+              <div>
+                <div class="text-lg font-semibold tabular-nums text-emerald-600">
+                  {{ pct(expMetrics.effect.treatment_up_rate) }}
+                </div>
+                <div class="mt-0.5 text-[11px] text-gray-500 dark:text-slate-400">
+                  注入组好评率
+                </div>
+              </div>
+              <div>
+                <div class="text-lg font-semibold tabular-nums text-gray-600 dark:text-slate-300">
+                  {{ pct(expMetrics.effect.control_up_rate) }}
+                </div>
+                <div class="mt-0.5 text-[11px] text-gray-500 dark:text-slate-400">
+                  对照组好评率（{{ Math.round(expMetrics.effect.control_ratio * 100) }}% 分流）
+                </div>
+              </div>
+            </div>
+
+            <div class="mt-4 grid grid-cols-4 gap-3 text-center text-xs">
+              <div>
+                <div class="font-semibold tabular-nums text-gray-800 dark:text-slate-200">
+                  {{ expMetrics.health.draft }}
+                </div>
+                <div class="text-[11px] text-gray-500 dark:text-slate-400">待审</div>
+              </div>
+              <div>
+                <div class="font-semibold tabular-nums text-gray-800 dark:text-slate-200">
+                  {{ expMetrics.health.approved }}
+                </div>
+                <div class="text-[11px] text-gray-500 dark:text-slate-400">生效中</div>
+              </div>
+              <div>
+                <div class="font-semibold tabular-nums text-gray-800 dark:text-slate-200">
+                  {{ expMetrics.health.stale }}
+                </div>
+                <div class="text-[11px] text-gray-500 dark:text-slate-400">已过期</div>
+              </div>
+              <div>
+                <div class="font-semibold tabular-nums text-gray-800 dark:text-slate-200">
+                  {{ pct(expMetrics.reflection_quality.reject_rate) }}
+                </div>
+                <div class="text-[11px] text-gray-500 dark:text-slate-400">
+                  反思驳回率（{{ expMetrics.reflection_quality.auto_reviewed }} 抽检）
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+
       <!-- 第 4 层：近期动态（活跃用户 + 最近调用） -->
       <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <RecentUsersCard
@@ -945,6 +1020,56 @@ const fetchChatFeedbackStats = async () => {
   }
 };
 
+/** 经验效果看板（P4-T1）：注入率、两组正反馈率对比、健康度、反思抽检不合格率。 */
+interface ExperienceMetrics {
+  injection: { injection_rate: number; injected_turns: number; total_turns: number };
+  effect: {
+    treatment_up_rate: number | null;
+    control_up_rate: number | null;
+    uplift: number | null;
+    verdict: string;
+    control_ratio: number;
+  };
+  health: { draft: number; approved: number; rejected: number; archived: number; stale: number };
+  reflection_quality: {
+    auto_total: number;
+    auto_reviewed: number;
+    auto_rejected: number;
+    reject_rate: number | null;
+  };
+}
+
+const expMetrics = ref<ExperienceMetrics | null>(null);
+
+/** 结论的中文文案与配色；后端只给机器判定，展示层负责人话。 */
+const expVerdict = computed(() => {
+  const v = expMetrics.value?.effect.verdict;
+  if (v === "effective")
+    return { text: "注入有效（≥5pp）", cls: "text-emerald-600" };
+  if (v === "worse") return { text: "低于对照组，需排查", cls: "text-rose-500" };
+  if (v === "no_effect_yet") return { text: "暂无效果，先看提炼质量", cls: "text-amber-600" };
+  return { text: "样本不足 / 未开启对照", cls: "text-gray-400 dark:text-slate-500" };
+});
+
+const pct = (v: number | null | undefined) =>
+  v === null || v === undefined ? "—" : `${Math.round(v * 1000) / 10}%`;
+
+const fetchExperienceMetrics = async () => {
+  const seq = dataSeq;
+  try {
+    const response = await axios.get(
+      `${API_BASE}/api/portal/dashboard/experience-metrics`,
+      { params: rangeParams.value }
+    );
+    if (seq !== dataSeq) return;
+    expMetrics.value = response.data?.data ?? null;
+  } catch (error) {
+    if (seq !== dataSeq) return;
+    console.error("Failed to fetch experience metrics:", error);
+    reportSectionError("经验效果");
+  }
+};
+
 const fetchAgentStats = async () => {
   const seq = dataSeq;
   try {
@@ -1096,6 +1221,7 @@ const refreshData = async () => {
       fetchTrends24h(),
       fetchOnlineUsers(),
       fetchChatFeedbackStats(),
+      fetchExperienceMetrics(),
     ]);
   } finally {
     loading.value = false;
