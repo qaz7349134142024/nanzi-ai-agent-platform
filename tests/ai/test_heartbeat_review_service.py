@@ -177,7 +177,8 @@ def test_drift_no_alert_when_all_clean():
     assert compute_drift_alerts(current, _window(100, 60), stale_experiences=3) == []
 
 
-def test_summary_contains_alert_lines():
+def test_summary_excludes_alert_lines():
+    """告警只走结构化 drift_alerts 字段（看板着色渲染），不重复进 summary 文本。"""
     report = {
         "window": {"start": "2026-12-07T00:00:00", "end": "2026-12-13T00:00:00"},
         "current": _window(100, 30),
@@ -189,4 +190,5 @@ def test_summary_contains_alert_lines():
         ],
     }
     summary = render_report_summary(report)
-    assert "⚠" in summary and "正反馈率环比下跌" in summary
+    assert "⚠" not in summary
+    assert "正反馈率环比下跌" not in summary

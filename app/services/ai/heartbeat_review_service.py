@@ -237,8 +237,8 @@ def render_report_summary(report: dict[str, Any]) -> str:
         )
     else:
         lines.append("本窗内没有工具失败记录。")
-    for alert in report.get("drift_alerts") or []:
-        lines.append("⚠ %s" % alert.get("message", ""))
+    # 告警不进 summary：drift_alerts 是结构化字段，由看板单独着色渲染，
+    # 双份输出会让同一条告警在页面上出现两次。
     return newline.join(lines)
 
 
