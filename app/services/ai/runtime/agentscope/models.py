@@ -381,6 +381,33 @@ def create_openai_chat_model(config: AgentScopeModelConfig):
 
         async def _call_api_once(self, *args: Any, **kwargs: Any) -> Any:
             request_kwargs = dict(kwargs)
+            # 请求指纹（debug 级）：供应商前缀缓存（如 GLM cached_tokens）不命中时，
+            # 用相邻两轮的 system_hash / first_msg_hash / tools_hash 三段对比即可
+            # 定位是哪一段被动态内容打穿——system 逐字节一致但 cache_in=0 时，
+            # 差异必然在 messages 前缀其它部分或 tools 序列化上。
+            try:
+                import hashlib as _hashlib
+
+                def _seg_hash(value: Any) -> str:
+                    return _hashlib.sha256(
+                        json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+                    ).hexdigest()[:12]
+
+                _msgs = request_kwargs.get("messages")
+                _tools = request_kwargs.get("tools")
+                logger.debug(
+                    "[ModelRequestFingerprint] model=%s messages=%s system_hash=%s "
+                    "first_msg_hash=%s n_msgs=%s tools_hash=%s n_tools=%s",
+                    self.model,
+                    len(_msgs) if isinstance(_msgs, list) else "?",
+                    _seg_hash(_msgs[0].get("content") if isinstance(_msgs, list) and _msgs and isinstance(_msgs[0], dict) else None),
+                    _seg_hash(_msgs[1].get("content") if isinstance(_msgs, list) and len(_msgs) > 1 and isinstance(_msgs[1], dict) else None),
+                    len(_msgs) if isinstance(_msgs, list) else "?",
+                    _seg_hash(_tools) if _tools else "none",
+                    len(_tools) if isinstance(_tools, list) else 0,
+                )
+            except Exception:
+                pass
             # 思考协议下上游拒收「强制调用某个工具」：本地已开启思考时，
             # 这里先把强制约束摘掉，避免整轮请求 400。
             if (

@@ -1876,7 +1876,7 @@ class AssistantAgentRunner(BaseExecutor):
                 return
 
         # 1. Prepare LLM
-        tools = await self._resolve_runtime_tools_from_config()
+        tools = await self._resolve_runtime_tools_from_config(user_query=user_query)
         tools = self._apply_knowledge_fallback_budget(tools)
         # 入口处的 run_config 只能下发全局超时；版本级覆盖要等工具解析完才知道。
         # 这里补发解析后的实际值，前端「已耗时 / 上限」才与真实失败时刻一致。
@@ -3679,7 +3679,9 @@ class AssistantAgentRunner(BaseExecutor):
             return pending.agent, pending.tools, pending.native_model, pending.state
 
         ctx = pending.snapshot.runner_context
-        tools = await self._resolve_runtime_tools_from_config()
+        tools = await self._resolve_runtime_tools_from_config(
+            user_query=str(ctx.get("current_user_query") or "") or None
+        )
         tools = self._apply_knowledge_fallback_budget(tools)
         native_model_handle = await AgentConfigProvider.get_configured_llm(
             streaming=True,
@@ -3720,7 +3722,11 @@ class AssistantAgentRunner(BaseExecutor):
             state["tool_data"] = {}
         return agent, tools, native_model, state
 
-    async def _resolve_runtime_tools_from_config(self) -> List[RuntimeToolSpec]:
+    async def _resolve_runtime_tools_from_config(
+        self,
+        *,
+        user_query: Optional[str] = None,
+    ) -> List[RuntimeToolSpec]:
         from app.services.ai.tools.agent_delegate_tool import (
             DELEGATION_BATCH_TOOL_NAME,
             DELEGATION_TOOL_NAME,
@@ -3772,6 +3778,7 @@ class AssistantAgentRunner(BaseExecutor):
             agent_timeout=getattr(self.config, "toolcall_timeout_seconds", None),
             tool_timeouts=collect_tool_timeouts(configured_tools),
         )
+        tools = await self._apply_chat_tool_pruning(tools, configured_tools, user_query)
         from app.core.context import get_current_agent_context
         from app.services.ai.tools.session_status import runtime_tool_capability_from_spec
 
@@ -3781,6 +3788,100 @@ class AssistantAgentRunner(BaseExecutor):
                 runtime_tool_capability_from_spec(spec) for spec in tools
             ]
         return tools
+
+    async def _apply_chat_tool_pruning(
+        self,
+        tools: List[RuntimeToolSpec],
+        configured_tools: List[Any],
+        user_query: Optional[str],
+    ) -> List[RuntimeToolSpec]:
+        """问候/寒暄轮裁剪隐式运行时工具（P0-工具裁剪）。
+
+        实测依据（2026-12-13，glm-5.3-flash 直调对照实验）：18.7k prompt 无 tools
+        时 TTFT≈1.0s，带上 15 个工具 schema 后 TTFT≈4.6s（×4.4），平台整轮 9.0s。
+        纯问候轮模型不会调用任何工具，全量 schema 是纯延迟税。
+
+        裁剪条件（全部满足才生效，任何一条不满足原样返回）：
+        - turn_kind=general（非数据/知识轮）；
+        - 命中 looks_like_greeting（纯问候/自我介绍/致谢，复合业务词自动阻断）；
+        - 智能体没有显式绑定工具——能力契约由配置决定，不由轮次推断；
+        - 无 grounding 取证要求、无跨会话记忆召回意图、无工具元数据询问、
+          非快捷结果追问（这些信号出现说明本轮可能需要工具）；
+        - 配置开关 ``agent_chat_tool_pruning_enabled``（默认开启）。
+
+        只裁隐式运行时工具；显式绑定/MCP/ChatBI 运行时工具一律保留。
+        任何异常都降级为不裁剪——裁剪是增益项，绝不能让问候轮失败。
+        """
+        try:
+            turn_kind = str(
+                getattr(self.turn_decision, "turn_kind", "") or ""
+            ).strip().lower()
+            if turn_kind != "general":
+                return tools
+            if configured_tools:
+                return tools
+
+            from app.services.config_service import ConfigService
+
+            enabled = str(
+                await ConfigService.get("agent_chat_tool_pruning_enabled", "true")
+                or "true"
+            ).strip().lower()
+            if enabled not in {"1", "true", "yes", "on"}:
+                return tools
+
+            from app.utils.skill_metadata import extract_plain_user_query
+
+            plain_query = extract_plain_user_query(str(user_query or ""))
+            if not plain_query:
+                return tools
+
+            from app.services.ai.intent_service import looks_like_greeting
+            from app.services.ai.tool_nudge_policy import is_tool_meta_query
+
+            if not looks_like_greeting(plain_query):
+                return tools
+            if is_tool_meta_query(plain_query):
+                return tools
+
+            # 复合信号：出现任何一种都说明本轮可能真的需要工具，保守不裁。
+            if (self.execution_options or {}).get("grounding_action"):
+                return tools
+            if (self.execution_options or {}).get("quick_context"):
+                return tools
+            grounding_decision = self._resolve_grounding_request_decision(plain_query)
+            if getattr(grounding_decision, "required", False):
+                return tools
+            from app.services.ai.memory_recall_policy import (
+                looks_like_cross_session_recall_query,
+            )
+
+            if looks_like_cross_session_recall_query(plain_query):
+                return tools
+
+            # 只裁隐式工具：名字来自隐式全集（含 main 的委派/todo 隐式挂载）。
+            implicit_names = {
+                str(getattr(item, "name", "") or "")
+                for item in ToolRegistry.get_system_implicit_tools()
+            }
+            implicit_names.update({"sub_agent_call", "sub_agent_batch_call", "todo_write"})
+            pruned = [
+                item
+                for item in tools
+                if str(getattr(item, "name", "") or "") not in implicit_names
+            ]
+            if len(pruned) == len(tools):
+                return tools
+            logger.info(
+                "[ToolPruning] greeting turn pruned %d implicit tools (kept %d) query=%r",
+                len(tools) - len(pruned),
+                len(pruned),
+                plain_query[:20],
+            )
+            return pruned
+        except Exception:
+            logger.warning("[ToolPruning] skipped, degraded to unpruned tools", exc_info=True)
+            return tools
 
     def _apply_knowledge_fallback_budget(
         self,
