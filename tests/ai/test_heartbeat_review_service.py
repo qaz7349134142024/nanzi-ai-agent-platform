@@ -122,3 +122,71 @@ def test_render_summary_empty_window():
     assert "没有带反馈的轮次" in summary
     assert "没有带标签的负反馈" in summary
     assert "没有工具失败记录" in summary
+
+
+# --------------------------------------------------------------------------- #
+# 漂移告警（P3-T4 首片）
+# --------------------------------------------------------------------------- #
+
+from app.services.ai.heartbeat_review_service import compute_drift_alerts
+
+
+def test_drift_alert_on_up_rate_drop():
+    current = _window(100, 40)
+    previous = _window(100, 60)
+    alerts = compute_drift_alerts(current, previous)
+    codes = [a["code"] for a in alerts]
+    assert "up_rate_drop" in codes  # 40% vs 60%，跌 20pp
+
+
+def test_drift_no_alert_on_small_drop():
+    current = _window(100, 55)
+    previous = _window(100, 60)
+    alerts = compute_drift_alerts(current, previous)
+    assert [a for a in alerts if a["code"] == "up_rate_drop"] == []
+
+
+def test_drift_alert_on_tool_failure_rate():
+    current = _window(50, 25)
+    current["top_failing_tools"] = [
+        {"tool": "sql_query", "calls": 10, "failures": 6, "failure_rate": 0.6}
+    ]
+    alerts = compute_drift_alerts(current, _window(0, 0))
+    hit = [a for a in alerts if a["code"] == "tool_failure_rate"]
+    assert hit and hit[0]["tool"] == "sql_query"
+
+
+def test_drift_no_alert_when_failures_below_min_count():
+    current = _window(50, 25)
+    current["top_failing_tools"] = [
+        {"tool": "sql_query", "calls": 6, "failures": 3, "failure_rate": 0.5}
+    ]
+    alerts = compute_drift_alerts(current, _window(0, 0))
+    assert [a for a in alerts if a["code"] == "tool_failure_rate"] == []
+
+
+def test_drift_alert_on_stale_experiences():
+    alerts = compute_drift_alerts(_window(10, 5), _window(10, 5), stale_experiences=25)
+    hit = [a for a in alerts if a["code"] == "stale_experiences"]
+    assert hit and hit[0]["level"] == "info"
+
+
+def test_drift_no_alert_when_all_clean():
+    current = _window(100, 65)
+    current["top_failing_tools"] = []
+    assert compute_drift_alerts(current, _window(100, 60), stale_experiences=3) == []
+
+
+def test_summary_contains_alert_lines():
+    report = {
+        "window": {"start": "2026-12-07T00:00:00", "end": "2026-12-13T00:00:00"},
+        "current": _window(100, 30),
+        "delta": {"up_rate_delta": -0.3, "feedback_total_delta": 0},
+        "failure_codes": [],
+        "top_failing_tools": [],
+        "drift_alerts": [
+            {"code": "up_rate_drop", "level": "warn", "message": "正反馈率环比下跌 30.0pp"}
+        ],
+    }
+    summary = render_report_summary(report)
+    assert "⚠" in summary and "正反馈率环比下跌" in summary

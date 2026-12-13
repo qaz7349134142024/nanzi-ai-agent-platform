@@ -237,6 +237,8 @@ def render_report_summary(report: dict[str, Any]) -> str:
         )
     else:
         lines.append("本窗内没有工具失败记录。")
+    for alert in report.get("drift_alerts") or []:
+        lines.append("⚠ %s" % alert.get("message", ""))
     return newline.join(lines)
 
 
@@ -290,6 +292,7 @@ async def run_heartbeat_review(
     async with AsyncSessionLocal() as session:
         current = await aggregate_window(session, start=window_start, end=end)
         previous = await aggregate_window(session, start=previous_start, end=window_start)
+        stale_experiences = await count_stale_experiences(session)
 
     report = {
         "generated_at": end.isoformat(),
@@ -300,8 +303,13 @@ async def run_heartbeat_review(
         "delta": compute_delta(current, previous),
         "failure_codes": aggregate_codes(current["codes_by_source"]),
         "previous_failure_codes": aggregate_codes(previous["codes_by_source"]),
+        "stale_experiences": stale_experiences,
+        "drift_alerts": [],
         "summary": "",
     }
+    report["drift_alerts"] = compute_drift_alerts(
+        current, previous, stale_experiences=stale_experiences
+    )
     report["summary"] = render_report_summary(report)
     try:
         await ConfigService.set_config(
@@ -325,3 +333,85 @@ async def run_heartbeat_review(
         "feedback_total": current.get("feedback_total"),
         "up_rate": current.get("up_rate"),
     }
+
+
+# --------------------------------------------------------------------------- #
+# 漂移告警（P3-T4 首片）：确定性阈值判定，告警只是报告的附加段
+# --------------------------------------------------------------------------- #
+
+#: 阈值取向「宁可漏报不误报」：告警要人去查，误报会消耗信任。
+UP_RATE_DROP_PP = 0.10
+TOOL_FAILURE_RATE = 0.30
+TOOL_FAILURE_MIN_COUNT = 5
+STALE_EXPERIENCE_COUNT = 20
+
+
+def compute_drift_alerts(
+    current: dict[str, Any],
+    previous: dict[str, Any],
+    *,
+    stale_experiences: int = 0,
+) -> list[dict[str, Any]]:
+    """按固定阈值产出漂移告警（纯函数，无 IO）。
+
+    覆盖三类漂移：正反馈率环比大跌、单工具失败率异常、过期经验堆积。
+    SQL 口径失效与工具 schema 变更探测需要外部信号源，本片不覆盖。
+    """
+    alerts: list[dict[str, Any]] = []
+
+    delta = compute_delta(current, previous).get("up_rate_delta")
+    if delta is not None and delta <= -UP_RATE_DROP_PP:
+        alerts.append({
+            "code": "up_rate_drop",
+            "level": "warn",
+            "message": "正反馈率环比下跌 %spp，先查最近的经验提炼质量与注入配置"
+            % abs(round(delta * 100, 1)),
+        })
+
+    for tool in current.get("top_failing_tools") or []:
+        rate = float(tool.get("failure_rate") or 0.0)
+        failures = int(tool.get("failures") or 0)
+        if rate >= TOOL_FAILURE_RATE and failures >= TOOL_FAILURE_MIN_COUNT:
+            alerts.append({
+                "code": "tool_failure_rate",
+                "level": "warn",
+                "tool": str(tool.get("tool") or ""),
+                "message": "工具 %s 失败率 %s%%（%s/%s 次），检查凭据/参数模板/远端可用性"
+                % (
+                    tool.get("tool"),
+                    round(rate * 100, 1),
+                    failures,
+                    tool.get("calls"),
+                ),
+            })
+
+    if int(stale_experiences or 0) >= STALE_EXPERIENCE_COUNT:
+        alerts.append({
+            "code": "stale_experiences",
+            "level": "info",
+            "message": "已批准经验中 %s 条已过期（stale），考虑审核归档或等遗忘清扫处理"
+            % stale_experiences,
+        })
+
+    return alerts
+
+
+async def count_stale_experiences(db: Any) -> int:
+    """统计已批准但已过期（stale）的经验条数（告警数据源，轻量查询）。"""
+    from sqlalchemy import select
+
+    from app.models.experience import Experience
+    from app.services.ai.experience_service import is_stale
+
+    rows = (
+        await db.execute(
+            select(Experience.updated_at, Experience.use_count).where(
+                Experience.status == "approved"
+            )
+        )
+    ).all()
+    return sum(
+        1
+        for updated_at, use_count in rows
+        if is_stale(use_count=float(use_count or 0.0), updated_at=updated_at)
+    )

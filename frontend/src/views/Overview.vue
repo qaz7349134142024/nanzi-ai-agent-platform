@@ -489,6 +489,16 @@
                 <span class="text-[10px] text-gray-400 dark:text-slate-500">{{ heartbeatReport.window.start.slice(0, 10) }} ~ {{ heartbeatReport.window.end.slice(0, 10) }}</span>
               </div>
               <pre class="mt-2 whitespace-pre-wrap font-sans text-xs leading-relaxed text-gray-600 dark:text-slate-300">{{ heartbeatReport.summary }}</pre>
+              <div v-if="heartbeatReport.drift_alerts?.length" class="mt-1 space-y-0.5">
+                <p
+                  v-for="alert in heartbeatReport.drift_alerts"
+                  :key="alert.code + (alert.tool || '')"
+                  class="text-xs leading-relaxed"
+                  :class="alert.level === 'warn' ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-slate-400'"
+                >
+                  <span class="mr-1">⚠</span>{{ alert.message }}
+                </p>
+              </div>
               <div class="mt-2 grid grid-cols-3 gap-2">
                 <div class="rounded-lg bg-gray-50 p-2 dark:bg-slate-800/60">
                   <div class="text-sm font-semibold tabular-nums text-gray-800 dark:text-slate-100">{{ heartbeatReport.current.up_rate === null ? "—" : pct(heartbeatReport.current.up_rate) }}</div>
@@ -1155,6 +1165,8 @@ interface HeartbeatReport {
   current: { feedback_total: number; up_rate: number | null };
   delta: { up_rate_delta: number | null; feedback_total_delta: number };
   failure_codes: Array<{ code: string; label: string; count: number }>;
+  stale_experiences?: number;
+  drift_alerts?: Array<{ code: string; level: string; message: string; tool?: string }>;
   summary: string;
 }
 const heartbeatReport = ref<HeartbeatReport | null>(null);
