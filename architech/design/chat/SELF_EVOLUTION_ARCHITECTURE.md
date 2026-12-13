@@ -234,6 +234,16 @@ VALUES (
 - **经验命中率**（注入回合的正反馈占比）：需高于同场景对照组 5pp 才算有效。连续两周
   不达标，应先怀疑提炼质量（反思产出的到底是不是「做法」），再考虑放量。
 
+**关于 GLM thinking 参数透传（评估结论，2026-12-13）**：GLM-5.3-Flash 默认开思考，
+判一个场景词要烧 200 token、1.9~14.5 秒。探查 AgentScope 2.0.11 后确认：思考开关
+机制（`_get_disable_thinking_kwargs`）只作用于 structured-output 回退路径，且
+OpenAI provider（智谱兼容端点走的它）没有实现该方法；anthropic / dashscope /
+deepseek / moonshot / volcengine 有。要透传需改项目侧 chat client 的
+`generate_text` 封装并把 kwargs 透传到 provider 调用链。**评估为暂不实施**：
+场景校准已挪到离线任务（每日一次，延迟无实际影响），收益是省每条几秒的批处理
+时间；风险是动所有模型共用的调用链。等「thinking 开关需要进入对话主链路」时
+再做，届时顺带覆盖智谱。
+
 ## 8. 落地路线（在现有计划上的增量）
 
 | 阶段 | 任务 | 状态 |
