@@ -1181,8 +1181,17 @@ class ToolRegistry:
         """
         Get the list of system implicit tools that should be available to all agents
         but not necessarily visible in the configuration.
+
+        支持管理员通过配置 ``agent_implicit_tools_disabled``（逗号分隔工具名）禁用
+        隐式工具——背景：隐式全集 34 个的 schema 每轮全量进请求，供应商对带大量
+        tools 的 function-calling 请求处理显著变慢（实测 glm-5.3-flash TTFT ×4.4）；
+        瘦身应基于线上 trace 的真实调用频率做决策，因此这里只提供机制、默认全挂。
+        禁用名单走 60s 进程内快照（见 ``refresh_implicit_tools_disabled_cache``），
+        同步调用方（提示词组装等）用快照即可与异步调用方保持一致。
+        被禁用的工具仍可通过智能体显式配置挂载——名单只约束「隐式」来源。
         """
-        return SYSTEM_IMPLICIT_TOOLS + [
+        disabled = _disabled_implicit_tools_snapshot()
+        tools = SYSTEM_IMPLICIT_TOOLS + [
             update_user_preference,
             fetch_user_long_term_memory,
             delete_user_preference,
@@ -1206,3 +1215,61 @@ class ToolRegistry:
             read_skill_instruction,
             cls._portal_notification_tool,
         ]
+        if not disabled:
+            return tools
+        return [
+            tool
+            for tool in tools
+            if _implicit_tool_name(tool) not in disabled
+        ]
+
+# --------------------------------------------------------------------------- #
+# 隐式工具禁用名单（数据驱动瘦身的机制层）
+#
+# 背景：隐式全集 34 个的 schema 每轮全量进模型请求，供应商对带大量 tools 的
+# function-calling 请求处理显著变慢（实测 glm-5.3-flash TTFT ×4.4）。瘦身名单
+# 应基于线上 trace 的真实调用频率决策（ai_agent_execution_traces.tool_name），
+# 因此这里只提供机制：管理员配置 ``agent_implicit_tools_disabled``（逗号分隔
+# 工具名），默认空 = 全量挂载。被禁用工具仍可通过智能体显式配置挂载——名单
+# 只约束「隐式」来源，不改能力契约。
+#
+# 一致性：get_system_implicit_tools() 有 7 处调用方（两个 runner / 提示词组装 /
+# 委派工具等，部分在同步上下文），全部走同一份进程内快照，保证「提示词展示的
+# 工具清单」与「运行时实际挂载」不漂移。快照 60s TTL，由对话路径异步刷新；
+# 过期沿用旧值，初始空集，任何异常降级为不裁剪。
+# --------------------------------------------------------------------------- #
+
+_IMPLICIT_DISABLED_CACHE: dict[str, Any] = {
+    "names": frozenset(),
+    "fetched_at": 0.0,
+}
+_IMPLICIT_DISABLED_TTL_SECONDS = 60.0
+
+
+def _implicit_tool_name(tool: Any) -> str:
+    """隐式工具条目统一取名：函数对象取 ``__name__``，spec 对象取 ``name``。"""
+    return str(
+        getattr(tool, "name", None) or getattr(tool, "__name__", "") or ""
+    )
+
+
+def _disabled_implicit_tools_snapshot() -> frozenset[str]:
+    return frozenset(_IMPLICIT_DISABLED_CACHE.get("names") or ())
+
+
+async def refresh_implicit_tools_disabled_cache() -> None:
+    """刷新禁用名单快照；任何失败都保持旧值（机制是增益项，不能让工具挂载失败）。"""
+    try:
+        from app.services.config_service import ConfigService
+
+        raw = await ConfigService.get("agent_implicit_tools_disabled", "")
+        names = frozenset(
+            part.strip()
+            for part in str(raw or "").split(",")
+            if part.strip()
+        )
+        _IMPLICIT_DISABLED_CACHE["names"] = names
+        _IMPLICIT_DISABLED_CACHE["fetched_at"] = time.time()
+    except Exception:
+        return
+

@@ -393,16 +393,27 @@ def create_openai_chat_model(config: AgentScopeModelConfig):
                         json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
                     ).hexdigest()[:12]
 
+                def _msg_content(msg: Any) -> Any:
+                    """兼容 dict 与 AgentScope RuntimeMessage 对象。"""
+                    if isinstance(msg, dict):
+                        return msg.get("content")
+                    return getattr(msg, "content", None)
+
                 _msgs = request_kwargs.get("messages")
                 _tools = request_kwargs.get("tools")
+                _first_content = (
+                    _msg_content(_msgs[0]) if isinstance(_msgs, list) and _msgs else None
+                )
+                _second_content = (
+                    _msg_content(_msgs[1]) if isinstance(_msgs, list) and len(_msgs) > 1 else None
+                )
                 logger.debug(
-                    "[ModelRequestFingerprint] model=%s messages=%s system_hash=%s "
-                    "first_msg_hash=%s n_msgs=%s tools_hash=%s n_tools=%s",
+                    "[ModelRequestFingerprint] model=%s n_msgs=%s system_hash=%s "
+                    "second_hash=%s tools_hash=%s n_tools=%s",
                     self.model,
                     len(_msgs) if isinstance(_msgs, list) else "?",
-                    _seg_hash(_msgs[0].get("content") if isinstance(_msgs, list) and _msgs and isinstance(_msgs[0], dict) else None),
-                    _seg_hash(_msgs[1].get("content") if isinstance(_msgs, list) and len(_msgs) > 1 and isinstance(_msgs[1], dict) else None),
-                    len(_msgs) if isinstance(_msgs, list) else "?",
+                    _seg_hash(_first_content),
+                    _seg_hash(_second_content),
                     _seg_hash(_tools) if _tools else "none",
                     len(_tools) if isinstance(_tools, list) else 0,
                 )

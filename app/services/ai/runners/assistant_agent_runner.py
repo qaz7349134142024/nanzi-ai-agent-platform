@@ -3736,6 +3736,11 @@ class AssistantAgentRunner(BaseExecutor):
 
         raw_configured_tools = list(self.config.tools or [])
         delegation_disabled = is_delegation_explicitly_disabled(raw_configured_tools)
+        # 隐式工具禁用名单快照刷新：ConfigService 自带 60s 进程内缓存，
+        # 这里每轮 await 一次的实际开销可忽略；同步调用方读同一份快照。
+        from app.services.ai.tools.registry import refresh_implicit_tools_disabled_cache
+
+        await refresh_implicit_tools_disabled_cache()
         configured_tools = (
             [
                 item
