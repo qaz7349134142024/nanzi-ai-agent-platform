@@ -135,6 +135,7 @@ async def run_reflection_sweep(
     from app.core.orm import AsyncSessionLocal
     from app.models.audit import AgentExecutionHistory
     from app.services.ai.experience_reflection_service import reflect_trace
+    from app.services.ai.experience_service import calibrate_scene_offline
 
     since = datetime.now() - timedelta(hours=max(1, int(hours or _SCAN_HOURS)))
     async with AsyncSessionLocal() as session:
@@ -166,6 +167,16 @@ async def run_reflection_sweep(
             row = row_map.get(trace_id)
             if row is not None and await _is_rephrased_later(session, row):
                 rephrased.add(trace_id)
+
+    # 顺带用模型校准这些问题的场景判定，结果写缓存——对话路径只读缓存，
+    # 这样「用 AI 判断」不必付出几秒的对话延迟，校准成本落在日频任务里。
+    for trace_id in candidates:
+        row = row_map.get(trace_id)
+        if row is not None and len(row) >= 6 and row[5]:
+            try:
+                await calibrate_scene_offline(str(row[5]))
+            except Exception:
+                continue
 
     processed = 0
     stored = 0

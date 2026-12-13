@@ -425,6 +425,14 @@ SCENE_CLASSIFY_PROMPT = """你是政府审计业务的问题分类器。判断�
 - knowledge：查文档资料。翻项目档案、制度文件、会议纪要、背景材料
 - assistant：以上都不是的通用问答或闲聊
 
+区分要点：**问数据本身**（多少、哪些单位、分布、排名）是 data；**问条文规定**
+（第几条、怎么规定、依据）是 law。同一个业务领域可以问成两类。
+
+示例：
+- 「土地出让金是哪个单位收的」「交警罚款单笔金额分布」→ data
+- 「土地出让金管理办法第几条」「非税收入怎么规定的」→ law
+- 「这批付款有没有违规」→ issue
+
 只输出场景名本身，不要标点、不要解释。"""
 
 #: 场景判定结果的缓存时间。同一个问题反复出现时不必每次都问模型。
@@ -510,10 +518,16 @@ async def classify_scene_with_llm(user_query: str) -> str:
 async def resolve_experience_scene_async(
     turn_decision: Any, *, user_query: str = ""
 ) -> str:
-    """场景判定主入口：**先由模型判断**，关键词只作降级。
+    """场景判定主入口：**缓存优先（AI 判过的），未命中用关键词，绝不在此调模型**。
 
-    判定结果按问题模式缓存（7 天）：同一个问题反复出现时不必每次问模型，
-    否则每轮对话都要多一次 LLM 调用。
+    实测：真实模型判一次场景要 1~14 秒（即使登记时关了 thinking，AgentScope 的
+    openai provider 未必透传该参数）。放在对话路径上等于每轮多几秒首 token 延迟，
+    这在对话场景不可接受。
+
+    所以改成离线学习：检索路径只读缓存与关键词（零延迟），模型校准由
+    反思扫描任务（每日）批量完成并写缓存。首日可能用关键词判得不准，
+    次日起逐步以模型结果为准——这正是「越用越准」应有的形态：学习在后台，
+    用户在对话里感知不到成本。
     """
     text = str(user_query or "").strip()
     if not text:
@@ -522,14 +536,21 @@ async def resolve_experience_scene_async(
     cached = await _get_cached_scene(text)
     if cached:
         return cached
+    return _keyword_scene(turn_decision, text)
 
+
+async def calibrate_scene_offline(user_query: str) -> str:
+    """离线校准：问模型并把结果写进缓存。供反思扫描与维护任务调用。"""
+    text = str(user_query or "").strip()
+    if not text:
+        return ""
+    existing = await _get_cached_scene(text)
+    if existing:
+        return existing
     scene = await classify_scene_with_llm(text)
     if scene:
         await _cache_scene(text, scene)
-        return scene
-
-    # 模型不可用（缺 Key、超时、解析失败）才退回关键词，保证注入链路不中断。
-    return _keyword_scene(turn_decision, text)
+    return scene
 
 
 def normalize_injection_config(raw: Any) -> dict[str, Any]:
