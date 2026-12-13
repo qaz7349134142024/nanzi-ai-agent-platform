@@ -117,3 +117,40 @@ def test_data_and_knowledge_keywords_work_without_route_help():
     assert resolve_experience_scene(general, user_query="上月销售额是多少") == "data"
     assert resolve_experience_scene(general, user_query="这个项目的背景资料") == "knowledge"
     assert resolve_experience_scene(general, user_query="供应商台账明细") == "data"
+
+
+def test_audit_bigdata_domains_map_to_data_scene():
+    """审计大数据分析的典型领域（财政/财务/医保/公积金/社保）都属于 data。"""
+    from types import SimpleNamespace
+
+    general = SimpleNamespace(turn_kind="general")
+    for query in (
+        "财政数据分析",
+        "医保基金支出异常分析",
+        "公积金缴存情况统计",
+        "三公经费超标的单位有哪些",
+        "专项资金拨付到哪些单位了",
+        "社保参保人数比对",
+        "凭证抽查结果汇总",
+        "财务往来款余额",
+    ):
+        assert resolve_experience_scene(general, user_query=query) == "data", query
+
+
+def test_regulation_wording_wins_over_domain_keywords():
+    """含「财政/医保」但同时是条款查询时，仍应判 law。"""
+    from types import SimpleNamespace
+
+    general = SimpleNamespace(turn_kind="general")
+    assert resolve_experience_scene(general, user_query="财政资金管理办法第几条") == "law"
+    assert resolve_experience_scene(general, user_query="医保条例对报销有哪些规定") == "law"
+
+
+def test_anomaly_belongs_to_data_while_suspicion_belongs_to_issue():
+    """「异常」是看指标异动，「疑点/问题线索」才是找问题。"""
+    from types import SimpleNamespace
+
+    general = SimpleNamespace(turn_kind="general")
+    assert resolve_experience_scene(general, user_query="医保基金支出异常分析") == "data"
+    assert resolve_experience_scene(general, user_query="这批数据有哪些疑点") == "issue"
+    assert resolve_experience_scene(general, user_query="有没有围标串标的问题线索") == "issue"
