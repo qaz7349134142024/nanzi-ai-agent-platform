@@ -37,9 +37,17 @@ async def list_feedback_reason_codes(_=Depends(require_api_key)):
     中文文案只在这里定义一份：前端渲染与后端统计都读同一份口径，避免两边各写
     一套导致「用户点的」和「看板算的」对不上。
     """
+    from app.utils.turn_feedback import USER_SELECTABLE_REASON_CODES
+
+    # 只回用户可选的标签：rephrased_query / aborted 是系统推断档位，出现在
+    # 点踩选择器里会诱导误选、污染显式统计。
     return {
         "code": 200,
-        "data": [{"value": key, "label": label} for key, label in REASON_CODE_LABELS.items()],
+        "data": [
+            {"value": key, "label": label}
+            for key, label in REASON_CODE_LABELS.items()
+            if key in USER_SELECTABLE_REASON_CODES
+        ],
     }
 
 @router.post("/feedback")

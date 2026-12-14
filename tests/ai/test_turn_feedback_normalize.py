@@ -61,7 +61,8 @@ def test_source_whitelist():
 def test_labels_and_whitelist_stay_in_sync():
     """文案表与白名单必须同源，否则会出现「能提交但没中文名」的标签。"""
     assert set(REASON_CODE_LABELS) == set(ALLOWED_REASON_CODES)
-    assert ALLOWED_FEEDBACK_SOURCES == {"explicit", "implicit"}
+    # A1 起为三档：explicit/implicit（用户动作触发）+ system（纯离线扫表）
+    assert ALLOWED_FEEDBACK_SOURCES == {"explicit", "implicit", "system"}
 
 
 def test_summary_keeps_whitelisted_rows_even_at_zero():
@@ -95,3 +96,22 @@ def test_summary_tolerates_legacy_scalar_and_garbage():
     assert all(row["count"] == 0 for row in summarize_reason_codes([None, 123, {"a": 1}]))
     by_code = {row["code"]: row["count"] for row in summarize_reason_codes(["too_slow"])}
     assert by_code["too_slow"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# 用户可选标签过滤（系统推断档位不进点踩选择器）
+# --------------------------------------------------------------------------- #
+
+def test_user_selectable_excludes_system_inferred_codes():
+    from app.utils.turn_feedback import USER_SELECTABLE_REASON_CODES
+
+    assert "rephrased_query" not in USER_SELECTABLE_REASON_CODES
+    assert "aborted" not in USER_SELECTABLE_REASON_CODES
+    # 用户真实会点的标签仍在
+    assert {"inaccurate", "too_slow", "tool_failed"} <= USER_SELECTABLE_REASON_CODES
+
+
+def test_user_selectable_is_subset_of_allowed():
+    from app.utils.turn_feedback import ALLOWED_REASON_CODES, USER_SELECTABLE_REASON_CODES
+
+    assert USER_SELECTABLE_REASON_CODES <= ALLOWED_REASON_CODES

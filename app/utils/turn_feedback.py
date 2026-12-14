@@ -22,6 +22,13 @@ REASON_CODE_LABELS: dict[str, str] = {
 
 ALLOWED_REASON_CODES = frozenset(REASON_CODE_LABELS)
 
+#: 用户点踩时**可手动选择**的标签。rephrased_query / aborted 是系统从行为推断的
+#: （同义重问、点停止生成），用户不会也不该把它们选成点踩原因——选择列表按
+#: 这份白名单过滤，统计与看板仍用全量 REASON_CODE_LABELS。
+USER_SELECTABLE_REASON_CODES = frozenset(
+    code for code in REASON_CODE_LABELS if code not in ("rephrased_query", "aborted")
+)
+
 #: 反馈来源：用户显式点赞/点踩、系统推断的隐式采纳，或纯系统离线信号。
 #: system 与 implicit 的区别：implicit 仍由用户的显式动作触发（如点踩后自动
 #: 归因补全），system 是没有任何用户动作、完全由离线扫描推断的信号（如同义
