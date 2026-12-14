@@ -72,10 +72,10 @@ pnpm store 两份），直接导致打包产物里出现重复模块与跨 chunk
 用户表示 PR/代码已合并后，**必须立即执行本地 git 同步**，不要只口头确认：
 
 1. `git fetch origin`
-2. **切回开发分支**：`git checkout dev-agentscope-mcp2.x`
-   —— 这是当前唯一的开发分支，日常开发都在它上面。`dev-agentscope` **已废弃**，不要再切过去。
+2. **切回当前开发分支**：仓库已改为**特性分支模式**（原 `dev-agentscope-mcp2.x` 分支不再存在，
+   `dev-agentscope` 也已废弃）。开发与 PR 均在当前使用的特性分支上进行（如 `feature/<topic>`）。
 3. 把刚合并的结果快进回来：`git merge --ff-only origin/main`
-   —— PR 固定从 `dev-agentscope-mcp2.x` 提到 `main`，合并结果落在 `origin/main` 上。
+   —— PR 从特性分支提到 `main`，合并结果落在 `origin/main` 上。
 4. 汇报：主工作分支最新 commit、与远程是否一致
 5. 提醒用户自行在控制台执行 `./dev.sh`（Agent **不**代跑）
 
@@ -87,7 +87,7 @@ pnpm store 两份），直接导致打包产物里出现重复模块与跨 chunk
 
 用户要求创建或更新 PR 时，**必须**按仓库根目录 [`PULL_REQUEST_TEMPLATE.md`](./PULL_REQUEST_TEMPLATE.md) 填写标题与正文（概要、核心变更、表结构变更清单、Commit Log、测试覆盖、备注），不要使用默认的 Summary/Test plan 两段式。提交前同步更新 `tests/CHECKLIST.md`，并在 PR 中注明。
 
-**分支约定**：开发在 `dev-agentscope-mcp2.x`，PR 一律提向 `main`（`--base main --head dev-agentscope-mcp2.x`）。`dev-agentscope` 已废弃，不再作为 head 或 base。
+**分支约定**：仓库为**特性分支模式**——日常开发在 `feature/<topic>` 特性分支上进行（以当前实际使用的分支为准），PR 一律提向 `main`（`--base main --head <当前特性分支>`）。原 `dev-agentscope-mcp2.x` 与 `dev-agentscope` 均已废弃。
 
 ## 开发环境服务启停
 
