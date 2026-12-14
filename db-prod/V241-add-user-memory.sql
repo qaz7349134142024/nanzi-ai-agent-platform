@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS `ai_user_memory` (
   `source_conversation_id` VARCHAR(64) NULL COMMENT 'source conversation id',
   `source_trace_id` VARCHAR(64) NULL COMMENT 'source trace id',
   `status` VARCHAR(16) NOT NULL DEFAULT 'active' COMMENT 'active/archived',
+  `confidence` FLOAT NOT NULL DEFAULT 0.7 COMMENT 'confidence 0-1',
   `use_count` FLOAT NOT NULL DEFAULT 0 COMMENT 'inject count',
   `up_count` FLOAT NOT NULL DEFAULT 0 COMMENT 'positive feedback count',
   `down_count` FLOAT NOT NULL DEFAULT 0 COMMENT 'negative feedback count',

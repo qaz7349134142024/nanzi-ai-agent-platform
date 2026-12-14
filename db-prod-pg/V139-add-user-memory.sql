@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS "ai_user_memory" (
   "source_conversation_id" VARCHAR(64),
   "source_trace_id" VARCHAR(64),
   "status" VARCHAR(16) NOT NULL DEFAULT 'active',
+  "confidence" REAL NOT NULL DEFAULT 0.7,
   "use_count" REAL NOT NULL DEFAULT 0,
   "up_count" REAL NOT NULL DEFAULT 0,
   "down_count" REAL NOT NULL DEFAULT 0,
