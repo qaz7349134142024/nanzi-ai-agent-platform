@@ -1099,6 +1099,17 @@ interface ExperienceMetrics {
     uplift: number | null;
     verdict: string;
     control_ratio: number;
+    // P3-T3 判定自动化：老后端无此段，可选——缺失时退回旧 verdict 文案。
+    judgment?: {
+      verdict: string;
+      verdict_label: string;
+      recommendation: string;
+      needed_per_arm: number;
+      uplift: number | null;
+      ci_lower: number | null;
+      ci_upper: number | null;
+      min_sample: number;
+    };
   };
   health: { draft: number; approved: number; rejected: number; archived: number; stale: number };
   reflection_quality: {
@@ -1119,8 +1130,24 @@ interface ExperienceMetrics {
 
 const expMetrics = ref<ExperienceMetrics | null>(null);
 
-/** 结论的中文文案与配色；后端只给机器判定，展示层负责人话。 */
+/** 结论的中文文案与配色：优先用 P3-T3 统计判定（带样本量口径），老后端退回旧文案。 */
 const expVerdict = computed(() => {
+  const j = expMetrics.value?.effect.judgment;
+  if (j) {
+    const cls =
+      j.verdict === "effective"
+        ? "text-emerald-600"
+        : j.verdict === "worse"
+          ? "text-rose-500"
+          : j.verdict === "insufficient_data"
+            ? "text-gray-400 dark:text-slate-500"
+            : "text-amber-600";
+    const tail =
+      j.verdict === "insufficient_data" && j.needed_per_arm > 0
+        ? `（每组还差 ${j.needed_per_arm} 条反馈）`
+        : "";
+    return { text: j.verdict_label + tail, cls };
+  }
   const v = expMetrics.value?.effect.verdict;
   if (v === "effective")
     return { text: "注入有效（≥5pp）", cls: "text-emerald-600" };

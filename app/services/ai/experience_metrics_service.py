@@ -50,6 +50,7 @@ async def get_experience_metrics(
 
     from app.models.audit import AgentExecutionHistory
     from app.models.experience import Experience
+    from app.services.ai.ab_judgment_service import judge_ab
     from app.services.ai.experience_service import (
         is_control_group,
         is_stale,
@@ -166,6 +167,14 @@ async def get_experience_metrics(
             "control_feedback_turns": len(control_feedback),
             "control_ratio": control_ratio,
             "verdict": _verdict(treatment_rate, control_rate),
+            # P3-T3 判定自动化：带样本量门槛与 95% CI 的统计判定 + 运营建议。
+            # 老前端不认识 judgment 字段会自动忽略，向后兼容。
+            "judgment": judge_ab(
+                treatment_rate=treatment_rate,
+                control_rate=control_rate,
+                treatment_n=len(injected_feedback),
+                control_n=len(control_feedback),
+            ),
         },
         "health": {
             "draft": status_counts.get("draft", 0),
